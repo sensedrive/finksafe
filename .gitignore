@@ -1,0 +1,7 @@
+.build/
+build/
+node_modules/
+.env
+.env.agent
+sandbox-workspace/
+.swiftpm/

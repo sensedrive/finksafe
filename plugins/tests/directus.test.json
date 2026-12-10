@@ -1,0 +1,40 @@
+{
+  "plugin": "directus",
+  "scenarios": [
+    {
+      "name": "Login mit 2FA-Code, Artikel lesen",
+      "now": 1700000000,
+      "entry": { "url": "https://cms.example", "email": "bot@example.com", "password": "FAKE-DIRECTUS-PW", "otp": "JBSWY3DPEHPK3PXP" },
+      "secrets": ["FAKE-DIRECTUS-PW", "JBSWY3DPEHPK3PXP", "FAKE-DIRECTUS-ACCESS-0001"],
+      "exchanges": [
+        {
+          "expect": {
+            "method": "POST", "url": "https://cms.example/auth/login",
+            "json": { "email": "bot@example.com", "password": "FAKE-DIRECTUS-PW", "otp": "324550", "mode": "json" }
+          },
+          "respond": { "status": 200, "json": { "data": { "access_token": "FAKE-DIRECTUS-ACCESS-0001", "expires": 900000, "refresh_token": "FAKE-DIRECTUS-REFRESH-01" } } }
+        },
+        {
+          "expect": { "method": "GET", "url": "https://cms.example/items/articles", "headers": { "Authorization": "Bearer FAKE-DIRECTUS-ACCESS-0001" } },
+          "respond": { "status": 200, "json": { "data": [] } }
+        }
+      ],
+      "actions": [{ "request": { "method": "GET", "path": "/items/articles" }, "expect_status": 200 }]
+    },
+    {
+      "name": "Abgelaufenes Token: neu einloggen und wiederholen",
+      "entry": { "url": "https://cms.example", "email": "bot@example.com", "password": "FAKE-DIRECTUS-PW" },
+      "exchanges": [
+        { "expect": { "method": "POST", "url": "https://cms.example/auth/login", "json": { "mode": "json" } },
+          "respond": { "status": 200, "json": { "data": { "access_token": "FAKE-DIRECTUS-ACCESS-0002" } } } },
+        { "expect": { "method": "GET", "url": "https://cms.example/users/me", "headers": { "Authorization": "Bearer FAKE-DIRECTUS-ACCESS-0002" } },
+          "respond": { "status": 401, "json": { "errors": [{ "message": "Token expired." }] } } },
+        { "expect": { "method": "POST", "url": "https://cms.example/auth/login" },
+          "respond": { "status": 200, "json": { "data": { "access_token": "FAKE-DIRECTUS-ACCESS-0003" } } } },
+        { "expect": { "method": "GET", "url": "https://cms.example/users/me", "headers": { "Authorization": "Bearer FAKE-DIRECTUS-ACCESS-0003" } },
+          "respond": { "status": 200, "json": { "data": { "id": "u1" } } } }
+      ],
+      "actions": [{ "request": { "method": "GET", "path": "/users/me" }, "expect_status": 200 }]
+    }
+  ]
+}

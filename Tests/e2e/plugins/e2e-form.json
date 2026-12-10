@@ -1,0 +1,23 @@
+{
+  "id": "e2e-form",
+  "name": "E2E Formular-Login",
+  "description": "Testseite der e2e-Suite: Formular-Login mit Cookies, CSRF-Feld und Einmalcode.",
+  "fields": [
+    {"key": "url", "label": "Adresse", "type": "url", "required": true, "example": "http://127.0.0.1:47142"},
+    {"key": "username", "label": "Benutzername", "type": "text", "required": true},
+    {"key": "password", "label": "Passwort", "type": "secret", "required": true},
+    {"key": "otp", "label": "2FA", "type": "totp", "required": true}
+  ],
+  "base": "{url}",
+  "allow": ["/admin/api/**"],
+  "session": {"ttl": 900},
+  "login": [
+    {"name": "Anmeldeseite", "method": "GET", "url": "{base}/login", "expect": [200],
+     "extract": {"csrf": "regex:name=\"csrf\" value=\"([^\"]+)\""}},
+    {"name": "Passwort", "method": "POST", "url": "{base}/login",
+     "form": {"csrf": "{csrf}", "username": "{username}", "password": "{password}"}, "expect": [302]},
+    {"name": "Einmalcode", "method": "POST", "url": "{base}/login/otp", "form": {"code": "{otp}"}, "expect": [302]}
+  ],
+  "auth": {"headers": {"X-CSRF-Token": "{csrf}"}, "cookies": true},
+  "check": {"method": "GET", "path": "/admin/api/me", "success": [200], "invalid": [401, 403]}
+}

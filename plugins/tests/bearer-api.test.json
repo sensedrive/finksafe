@@ -1,0 +1,25 @@
+{
+  "plugin": "bearer-api",
+  "scenarios": [
+    {
+      "name": "Anfrage und Verbindung testen",
+      "entry": { "url": "https://api.example.com/v1", "token": "FAKE-BEARER-0001", "check_path": "/me" },
+      "exchanges": [
+        { "expect": { "method": "GET", "url": "https://api.example.com/v1/things", "headers": { "Authorization": "Bearer FAKE-BEARER-0001" } },
+          "respond": { "status": 200, "json": { "things": [] } } },
+        { "expect": { "method": "GET", "url": "https://api.example.com/v1/me" },
+          "respond": { "status": 200, "json": {} } }
+      ],
+      "actions": [
+        { "request": { "method": "GET", "path": "/things" }, "expect_status": 200 },
+        { "check": "success" }
+      ]
+    },
+    {
+      "name": "Kein http außer localhost",
+      "entry": { "url": "http://api.example.com", "token": "FAKE-BEARER-0002" },
+      "exchanges": [],
+      "actions": [{ "check": "not_configured" }]
+    }
+  ]
+}

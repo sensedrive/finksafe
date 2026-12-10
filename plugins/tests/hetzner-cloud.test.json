@@ -1,0 +1,34 @@
+{
+  "plugin": "hetzner-cloud",
+  "scenarios": [
+    {
+      "name": "Snapshot anlegen und Verbindung testen",
+      "entry": { "token": "FAKE-HETZNER-TOKEN-0001" },
+      "exchanges": [
+        {
+          "expect": { "method": "POST", "url": "https://api.hetzner.cloud/v1/servers/42/actions/create_image",
+                      "headers": { "Authorization": "Bearer FAKE-HETZNER-TOKEN-0001" }, "json": { "type": "snapshot" } },
+          "respond": { "status": 201, "json": { "image": { "id": 77 }, "action": { "id": 1, "status": "running" } } }
+        },
+        {
+          "expect": { "method": "GET", "url": "https://api.hetzner.cloud/v1/locations" },
+          "respond": { "status": 200, "json": { "locations": [] } }
+        }
+      ],
+      "actions": [
+        { "request": { "method": "POST", "path": "/servers/42/actions/create_image", "body": { "type": "snapshot", "description": "vor Update" } }, "expect_status": 201 },
+        { "check": "success" },
+        { "request": { "method": "GET", "path": "//evil.example/x" }, "expect_result": "invalid_request" }
+      ]
+    },
+    {
+      "name": "Ungültiges Token",
+      "entry": { "token": "FAKE-HETZNER-BAD" },
+      "exchanges": [
+        { "expect": { "method": "GET", "url": "https://api.hetzner.cloud/v1/locations" },
+          "respond": { "status": 401, "json": { "error": { "code": "unauthorized" } } } }
+      ],
+      "actions": [{ "check": "invalid_credentials" }]
+    }
+  ]
+}

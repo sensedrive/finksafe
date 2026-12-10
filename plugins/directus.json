@@ -1,0 +1,40 @@
+{
+  "id": "directus",
+  "name": "Directus",
+  "description": "Login über /auth/login mit E-Mail, Passwort und optional 2FA-Code (TOTP). Danach Inhalte über /items/…, Dateien über /files/….",
+  "fields": [
+    { "key": "url", "label": "Adresse", "type": "url", "required": true, "example": "https://cms.example.ch" },
+    { "key": "email", "label": "E-Mail", "type": "text", "required": true },
+    { "key": "password", "label": "Passwort", "type": "secret", "required": true },
+    { "key": "otp", "label": "2FA (TOTP)", "type": "totp", "help": "Nur wenn 2FA für den Benutzer aktiv ist: QR-Code oder Schlüssel" }
+  ],
+  "base": "{url}",
+  "allow": [
+    "/items/**", "/files/**", "/folders/**", "/assets/**", "/users/**", "/roles/**", "/permissions/**", "/policies/**",
+    "/collections/**", "/fields/**", "/relations/**", "/revisions/**", "/activity/**", "/translations/**",
+    "/flows/**", "/operations/**", "/presets/**", "/settings", "/server/**", "/utils/**", "/schema/**"
+  ],
+  "session": { "ttl": 600 },
+  "login": [
+    {
+      "name": "login mit 2FA",
+      "when": "otp",
+      "method": "POST",
+      "url": "{base}/auth/login",
+      "json": { "email": "{email}", "password": "{password}", "otp": "{otp}", "mode": "json" },
+      "expect": [200],
+      "extract": { "token": "json:data.access_token" }
+    },
+    {
+      "name": "login",
+      "unless": "otp",
+      "method": "POST",
+      "url": "{base}/auth/login",
+      "json": { "email": "{email}", "password": "{password}", "mode": "json" },
+      "expect": [200],
+      "extract": { "token": "json:data.access_token" }
+    }
+  ],
+  "auth": { "headers": { "Authorization": "Bearer {token}" } },
+  "check": { "method": "GET", "path": "/users/me", "success": [200], "invalid": [401, 403] }
+}

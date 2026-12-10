@@ -1,0 +1,337 @@
+# Finksafe
+
+Tresor für Zugänge, die KI-Agenten benutzen dürfen, ohne sie je zu sehen: Webseiten-Logins (Payload, Directus …),
+API-Tokens (Hetzner, DigitalOcean …), 2FA-Codes (TOTP) und Passkeys. Finksafe meldet sich selbst an und reicht die
+Anfragen des Agenten eingeloggt durch. Was eine Seite oder API kann, beschreibt ein **Plugin** (eine JSON-Datei mit
+Tests). Zugriff gibt es nur nach Freigabe: per Touch ID in der App oder per Agentenschlüssel, höchstens 60 Minuten,
+jederzeit sperrbar.
+
+## Aufbau
+
+```mermaid
+flowchart LR
+  subgraph Agent["Agent (Claude Code, Buzz …)"]
+    A[Agent] -- stdio --> M[finksafe-mcp.mjs]
+  end
+  M -- "list_entries · check_login · request · unlock · lock" --> B
+  subgraph Mac["macOS"]
+    App[Finksafe.app<br/>SwiftUI, Touch ID] -- "private Pipe<br/>Einträge, Freigaben, Schlüssel" --> B[finksafe-broker]
+    B -- "nur Broker lesbar" --> K[(Schlüsselbund:<br/>Tresor)]
+    P[[Plugins<br/>im signierten Bundle]] --> B
+  end
+  B -- "Login + Anfrage, nur zur Basis-URL des Eintrags" --> S[cms.example.ch · cms.example · api.hetzner.cloud · api.digitalocean.com]
+```
+
+| Teil | Aufgabe |
+|---|---|
+| `Finksafe.app` (`Sources/Finksafe`) | Oberfläche im Stil von 1Password: Seitenleiste (Alle Einträge, je Plugin, Freigaben, Agentenschlüssel), Liste, Detail. Einträge anlegen/bearbeiten, OTP per QR-Bild, Passkeys erzeugen, Touch-ID-Freigaben, Agentenschlüssel. Startet den Broker als Kindprozess. |
+| `finksafe-broker` (`Sources/finksafe-broker`) | Einziger Prozess mit Zugriff auf den Tresor. Prüft Freigaben bei jeder Anfrage, führt Plugin-Logins aus (Passwort, Formular+CSRF+Cookies, TOTP, Passkey), cacht Sessions im Speicher, routet Anfragen, schwärzt Geheimnisse in Antworten. |
+| `FinksafeCore` | Tresor, Freigaben, Plugin-Engine, TOTP (RFC 6238), Software-Passkeys (WebAuthn, ES256), Routing-Prüfung. |
+| `plugins/*.json` + `plugins/tests/*.test.json` | Mitgelieferte Plugins und ihre Tests. |
+| `mcp/finksafe-mcp.mjs` | stdio-MCP-Server ohne Abhängigkeiten; Konfiguration nur über Umgebungsvariablen. |
+| `docker/` | Optionale abgeschottete Agentenlaufzeit (Linux-VM, Gateway). |
+
+## Schnellstart
+
+Voraussetzungen: macOS 14+, Xcode/Swift 6, Node 22+. Für die Agentenlaufzeit Docker Desktop.
+
+```sh
+make build      # baut build/Finksafe.app (signiert, Plugins im Bundle)
+make app        # startet die App; der Broker lauscht auf 127.0.0.1:47123
+make register   # MCP bei Claude Code registrieren (siehe unten)
+```
+
+In der App:
+1. „+“ → Plugin wählen (z. B. „Payload CMS (v3)“) → Name, Adresse, E-Mail, Passwort → „Anlegen“.
+2. Eintrag wählen → „Verbindung testen“.
+3. „Für 1 Stunde freigeben“ (Touch ID) – oder unter „Freigaben“ mehrere Einträge auf einmal.
+4. Im Agenten: „Liste meine Finksafe-Einträge“, „Hol die Seiten von cms.example.ch“.
+
+Signatur: `make build` nimmt die erste „Apple Development“-Identität aus dem Schlüsselbund (sonst ad-hoc,
+`FINKSAFE_SIGN_IDENTITY` überschreibt). Mit fester Identität bleibt der Tresor über Neubauten lesbar. Nach einem
+ad-hoc-Neubau zeigt die App „Tresor nicht lesbar“ → „Tresor freigeben …“ → macOS fragt einmal nach.
+
+## Installation und Updates
+
+```sh
+make install    # baut, kopiert nach /Applications und startet
+```
+
+Für den Dauerbetrieb `/Applications/Finksafe.app` unter Systemeinstellungen › Allgemein › Anmeldeobjekte eintragen;
+Agenten erreichen den Tresor nur, solange die App läuft.
+
+**Updates:** Die App fragt beim Start und alle 6 Stunden die neueste Release dieses Repos ab
+(`FinksafeUpdateRepository` in `Resources/Info.plist`). Gibt es eine neuere Version, erscheint unten in der
+Seitenleiste „Update x.y.z verfügbar“ mit Release-Notes, „Herunterladen“ und „Installieren und neu starten“; manuell
+über das App-Menü „Nach Updates suchen …“. Vor der Installation prüft die App
+- die SHA-256-Prüfsumme des Archivs,
+- dass die neue App gültig signiert ist und vom **selben Entwicklerteam** stammt wie die installierte (so bleibt der
+  Tresor lesbar, und eine untergeschobene App wird nicht installiert),
+- dass die Version im Archiv zur Release passt.
+
+Releases sind mit dem Apple-Development-Zertifikat des Maintainers signiert, nicht notarisiert. Auf anderen Macs
+blockiert Gatekeeper sie; dort aus dem Quellcode bauen (`make install`). Selbst gebaute Installationen nehmen keine
+Updates fremder Teams an – das ist Absicht.
+
+**Release erstellen** (Maintainer, sauberer Arbeitsstand, `gh` angemeldet):
+
+```sh
+make release VERSION=0.3.0 NOTES="- Neu: …"
+```
+
+Das Skript setzt Version und Build-Nummer, baut und signiert, führt Unit- und Plugin-Tests aus, packt
+`Finksafe-0.3.0.zip` samt `.sha256`, committet, taggt, pusht und legt die GitHub-Release an.
+
+## Mitgelieferte Plugins
+
+| Plugin | Felder | Anmeldung | Agent erreicht |
+|---|---|---|---|
+| `payload` – Payload CMS (v3) | Adresse, Benutzer-Sammlung (`users`), E-Mail, Passwort | `POST /api/<sammlung>/login` → `Authorization: JWT <token>`, Session bis `exp` (max. 1 h) | `/api/**` |
+| `directus` – Directus | Adresse, E-Mail, Passwort, 2FA (TOTP, optional) | `POST /auth/login` (mit `otp`, wenn gesetzt) → `Bearer` | `/items/**`, `/files/**`, `/users/**`, `/collections/**`, `/fields/**`, `/server/**` … |
+| `hetzner-cloud` – Hetzner Cloud API v1 | API-Token | `Bearer`, `https://api.hetzner.cloud/v1` | alles; Rechte bestimmt das Token (Read / Read & Write, ein Projekt) |
+| `hetzner-api` – Hetzner API v1 | API-Token | `Bearer`, `https://api.hetzner.com/v1` (z. B. Storage Boxes) | alles |
+| `digitalocean` – DigitalOcean API v2 | Personal Access Token | `Bearer`, `https://api.digitalocean.com/v2` (die API hinter `doctl`) | alles |
+| `bearer-api` – beliebige API mit Bearer-Token | Basis-URL, Token, Testpfad | `Bearer` | alles unter der Basis-URL |
+
+Beliebig viele Einträge pro Plugin, z. B. „Hetzner Prod“, „Hetzner Test“, „DO Kunde A“.
+
+`doctl` selbst wird nicht ausgeführt: Es würde das Token an einen Prozess geben, den der Agent steuert (und es mit
+`doctl auth init` auf die Platte schreiben). Das DigitalOcean-Plugin deckt dieselbe API ab.
+
+## Freigaben und Agentenschlüssel
+
+- **Touch ID:** in der App einen Eintrag oder eine Auswahl (oder alle) für 60 Minuten freigeben. Mehrere Freigaben
+  können gleichzeitig laufen; ein Eintrag ist nutzbar, solange eine ihn abdeckt.
+- **Agentenschlüssel:** unter „Agentenschlüssel“ → „Neuer Schlüssel“: Name (z. B. „Buzz“), gültig für ausgewählte
+  oder alle Einträge, Touch ID. Der Schlüssel (`fsk_…`) wird **einmal** angezeigt; im Tresor liegt nur sein SHA-256-Hash.
+  Beim Agenten als `FINKSAFE_AGENT_KEY` in die MCP-Konfiguration eintragen. Das MCP-Tool `unlock` gibt dann die
+  Einträge des Schlüssels für 60 Minuten frei. Widerrufen jederzeit in der App.
+- **Sperren:** „Jetzt sperren“ in der App oder MCP-Tool `lock` beendet alle Freigaben und verwirft alle Sessions.
+  Laufende Anfragen werden abgebrochen; ihr Ergebnis wird nicht mehr ausgeliefert.
+- Die Frist läuft ab der Freigabe (`CLOCK_MONOTONIC`, läuft im Ruhezustand weiter), Aufrufe verlängern sie nicht,
+  ein Neustart von App oder Broker sperrt alles.
+
+Ein Agentenschlüssel heißt: Der Agent kann sich ohne dich freigeben. Gib ihn nur für die Einträge aus, die dieser
+Agent wirklich braucht.
+
+## Audit-Log
+
+Unter „Protokoll“ zeigt die App jede Aktion: Zeit, Agent, Aktion, Eintrag, Details, Ergebnis, Dauer. Filter nach
+Agent und Eintrag; in der Detailansicht eines Eintrags stehen seine letzten Aktionen.
+
+- **Agentenaktionen:** `list_entries`, `check_login`, `request` (Methode und Pfad, z. B. `PATCH /api/pages/12` →
+  `HTTP 200`), `unlock`, `lock`. Auch abgewiesene Anfragen (`locked`, `invalid_request`, `denied`).
+- **App-Aktionen:** Freigabe per Touch ID, Sperren, Einträge speichern/löschen, Verbindung testen, OTP-Code anzeigen,
+  Passkeys, Agentenschlüssel erstellen/widerrufen, Tresor freigeben.
+- **Wer:** Mit Agentenschlüssel ist der Name **verifiziert** (Name des Schlüssels, grünes Siegel). Ohne Schlüssel
+  steht dort `FINKSAFE_AGENT_NAME` oder der MCP-Client aus dem Handshake (z. B. `claude-code 2.1.341`) als „nicht
+  verifiziert“, dazu der Prozess, der den MCP-Server gestartet hat (z. B. `claude`, pid). Aus der Agentenlaufzeit
+  kommende Anfragen sind mit `sandbox` markiert.
+- **Nie im Log:** Bodies, Query-Werte, Antworten, Passwörter, Tokens.
+- **Manipulationsschutz:** `~/Library/Application Support/Finksafe/audit.jsonl`, je Zeile
+  `<HMAC> <JSON>`. Das HMAC verkettet jede Zeile mit der vorherigen; der Schlüssel liegt im Tresor. Ändern, Einfügen
+  oder Löschen einer Zeile zeigt die App als „Protokoll wurde verändert (ab Eintrag N)“. Abschneiden am Ende und
+  Löschen der ganzen Datei sind so nicht erkennbar.
+
+## OTP und Passkeys
+
+- **OTP (TOTP):** Feld vom Typ `totp` (z. B. Directus „2FA“): `otpauth://…`-Link oder Base32-Schlüssel einfügen,
+  oder „QR-Code aus Bild …“. Finksafe berechnet den Code beim Login selbst. In der App zeigt „Code anzeigen“
+  (Touch ID) den aktuellen Code für dich.
+- **Passkeys:** Finksafe ist ein eigener Software-Authenticator (ES256, Attestation „none“) für **automatische**
+  Logins. Bei einem Eintrag mit Passkey-Feld und Registrierungsablauf im Plugin: „Passkey erstellen“ → Finksafe meldet
+  sich mit Passwort an und registriert einen zusätzlichen Passkey bei der Seite. Danach kann das Passwort gelöscht
+  werden; der Login läuft per Passkey. Bestehende Passkeys aus 1Password werden nicht übernommen, und Finksafe ist kein
+  Passkey-Anbieter für deinen Browser.
+
+## MCP-Konfiguration
+
+| Variable | Standard | Bedeutung |
+|---|---|---|
+| `FINKSAFE_BROKER` | `127.0.0.1:47123` | Broker; in der Agentenlaufzeit `gateway:47123` |
+| `FINKSAFE_AGENT_KEY` | – | Agentenschlüssel für `unlock` (optional), macht den Namen im Audit-Log verifiziert |
+| `FINKSAFE_AGENT_NAME` | – | Name im Audit-Log (ohne Schlüssel unverifiziert) |
+| `FINKSAFE_TIMEOUT_MS` | `90000` | Wartezeit auf eine Antwort |
+
+### Nur env hinterlegen, dann bei Claude registrieren
+
+```sh
+cp .env.example .env      # Werte setzen, optional FINKSAFE_AGENT_KEY
+make register             # = scripts/register-claude.sh, Standard-Scope user
+claude mcp get finksafe   # Status: ✔ Connected
+```
+
+Das Skript liest nur `FINKSAFE_*` aus `.env` (gesetzte Umgebungsvariablen haben Vorrang), weist Schlüssel mit
+`PASSWORD`, `SECRET` oder `TOKEN` im Namen ab und registriert per `claude mcp add-json`. Weitere Variablen:
+`FINKSAFE_MCP_NAME` (`finksafe`), `FINKSAFE_CLAUDE_SCOPE` (`user` | `local` | `project`), `FINKSAFE_MCP_PATH`,
+`FINKSAFE_NODE`, `FINKSAFE_ENV_FILE`.
+
+Andere Agenten (z. B. Buzz) – stdio-Eintrag:
+
+```json
+{
+  "mcpServers": {
+    "finksafe": {
+      "command": "node",
+      "args": ["/PFAD/ZU/finksafe/mcp/finksafe-mcp.mjs"],
+      "env": { "FINKSAFE_BROKER": "127.0.0.1:47123", "FINKSAFE_AGENT_KEY": "fsk_…" }
+    }
+  }
+}
+```
+
+### Werkzeuge
+
+| Tool | Eingabe | Antwort |
+|---|---|---|
+| `list_entries` | – | `entries`: id, name, plugin, base, allow, granted, remaining – nie Geheimnisse |
+| `check_login` | `entry` | `success` · `invalid_credentials` · `locked` · `expired` · `unavailable` · `invalid_request` |
+| `request` | `entry`, `method` (GET/POST/PUT/PATCH/DELETE), `path`, optional `query`, `body` oder `raw` (`content_type` + `base64`, z. B. Uploads) | `status: ok` + `http_status`, `content_type`, `body` (oder `body_base64`); sonst `locked` · `expired` · `not_configured` · `invalid_request` · `login_failed` · `unavailable` |
+| `unlock` | – (Schlüssel aus env) | `unlocked` + Einträge · `denied` · `not_configured` |
+| `lock` | – | `locked` |
+
+Beispiel (MCP Inspector):
+
+```sh
+npx -y @modelcontextprotocol/inspector --cli node mcp/finksafe-mcp.mjs \
+  --method tools/call --tool-name request \
+  --tool-arg entry=cms.example.ch --tool-arg method=GET --tool-arg path=/api/pages
+```
+
+Finksafe garantiert für `request`:
+- Ziel ist immer die Basis-URL des Eintrags (https; http nur für localhost), der Pfad muss zu den `allow`-Mustern des
+  Plugins passen; `..`, `//`, `?`, `#`, `%` im Pfad werden abgewiesen. Keine Redirects, keine Proxies.
+- Anmeldedaten hängt der Broker an. Passwörter, Tokens, OTP-Geheimnisse, Session-Werte und Cookies werden in
+  Antworten durch `[redacted]` ersetzt.
+- Was die Seite antwortet, geht ansonsten unverändert an den Agenten (z. B. Inhalte, auch Root-Passwörter, die
+  Hetzner bei `reset_password` liefert). Was erlaubt ist, entscheidet der Zugang selbst (Rolle, Token-Rechte).
+
+## Plugins entwickeln
+
+Ein Plugin ist `plugins/<id>.json`, sein Test `plugins/tests/<id>.test.json`. Ablauf:
+
+```sh
+$EDITOR plugins/meinesite.json plugins/tests/meinesite.test.json
+make test-plugins     # alle Plugins gegen ihre Testszenarien, ohne Netz, Sekunden
+make build            # Plugins landen signiert im App-Bundle; Broker lädt nur diese
+```
+
+Beispiel Payload (gekürzt):
+
+```json
+{
+  "id": "payload", "name": "Payload CMS (v3)", "description": "…",
+  "fields": [
+    { "key": "url", "label": "Adresse", "type": "url", "required": true },
+    { "key": "collection", "label": "Benutzer-Sammlung", "type": "text", "default": "users" },
+    { "key": "email", "label": "E-Mail", "type": "text", "required": true },
+    { "key": "password", "label": "Passwort", "type": "secret", "required": true }
+  ],
+  "base": "{url}",
+  "allow": ["/api/**"],
+  "session": { "ttl": 3600, "expires_at": "{exp}" },
+  "login": [
+    { "name": "login", "method": "POST", "url": "{base}/api/{collection}/login",
+      "json": { "email": "{email}", "password": "{password}" }, "expect": [200],
+      "extract": { "token": "json:token", "exp": "json:exp" } }
+  ],
+  "auth": { "headers": { "Authorization": "JWT {token}" } },
+  "check": { "method": "GET", "path": "/api/{collection}/me", "success": [200], "invalid": [401, 403] }
+}
+```
+
+Referenz:
+- **Feldtypen:** `text`, `url`, `secret`, `totp` (liefert den aktuellen Code), `passkey`.
+- **Platzhalter:** `{feld}`, `{base}`, oder ein Wert, den ein früherer Schritt extrahiert hat; `{{`/`}}` sind
+  Klammern. Ein JSON-String, der genau `"{name}"` ist, setzt den Wert roh ein (z. B. eine Passkey-Antwort). Der
+  Loader lehnt unbekannte Platzhalter ab.
+- **Schritte:** `method`, `url` (muss auf der Seite der Basis-URL bleiben), `headers`, `json` oder `form`, `expect`
+  (Standard 2xx; 401/403 → falsche Zugangsdaten), `extract` (`json:pfad.0.feld`, `header:Name`, `cookie:name`,
+  `regex:(gruppe)`), `when`/`unless` (Feld gesetzt / nicht gesetzt). Cookies aus allen Schritten werden gesammelt und
+  mitgeschickt; Redirects werden nie verfolgt (eine 302 ist nur ein Status).
+- **Passkey-Schritte:** `{"passkey_assert": {"field": "passkey", "options": "{opts}"}, "as": "assertion"}` im Login;
+  `{"passkey_create": …, "as": "credential"}` in `passkey_registration` (läuft nach dem Login).
+- **`auth`:** `headers`, `query`, `cookies: true` – auf jede durchgereichte Anfrage angewendet.
+- **`session`:** `ttl` (Sekunden, Standard 600) und/oder `expires_at` (Unix-Zeit). Eine 401 auf eine durchgereichte
+  Anfrage löst einmal einen neuen Login aus.
+- **`check`:** für „Verbindung testen“ und `check_login`.
+
+Testszenario: `entry` (Feldwerte, künstlich), `exchanges` (erwartete Anfragen – Methode, exakte URL, Header-/JSON-/
+Formular-Teilmengen – und die Antworten darauf), `actions` (`{"check": "success"}`,
+`{"request": {…}, "expect_status": 200}` oder `"expect_result": "invalid_request"`), optional `now` (feste Zeit für
+TOTP) und `secrets` (Werte, die in keiner Agenten-Ausgabe auftauchen dürfen). Der Runner scheitert bei falscher
+Reihenfolge, abweichendem Inhalt, ungenutzten Erwartungen oder sichtbaren Geheimnissen.
+
+## Agentenlaufzeit (Docker)
+
+```sh
+claude setup-token     # Claude-Anmeldung für den Container (oder API-Key)
+( umask 077; read -rs "?Token: " T; printf 'CLAUDE_CODE_OAUTH_TOKEN=%s\n' "$T" > .env.agent )
+make sandbox           # Gateway + Shell im Agent-Container; dort: claude
+```
+
+Der Agent-Container hängt nur an einem internen Netz. Erreichbar ist nur das Gateway:
+- `gateway:47123` leitet nur die fünf Broker-Operationen weiter, aus ihren bekannten Feldern neu aufgebaut.
+- `gateway:3128` ist ein HTTPS-Proxy nur zu `FINKSAFE_EGRESS_ALLOW` (Standard `api.anthropic.com`).
+
+Geteilt wird nur `FINKSAFE_WORKSPACE` (Standard `sandbox-workspace/`). Mounte weder `$HOME` noch dieses Repo. Für
+`unlock` im Container `FINKSAFE_AGENT_KEY` in `.env.agent` eintragen und im Container `FINKSAFE_AGENT_KEY=…
+sh /opt/finksafe/register-claude.sh` ausführen.
+
+## Sicherheitsgrenze
+
+| Grenze | Umsetzung | Automatisch geprüft |
+|---|---|---|
+| Geheimnisse nur im Broker | Ein Schlüsselbund-Eintrag (Tresor), lesbar nur für die signierte Broker-Binary; App bekommt nie Werte zurück | Fremdes Programm liest still → abgelehnt; Status zeigt Geheimnisse nur als „gesetzt“ |
+| Steuerung nur aus der App | Private stdin/stdout-Pipe; Produktiv-Broker startet nur unter der signierten App und nur mit intaktem Bundle (Plugins) | Fremder Start → Exit 78 |
+| Freigabe | Touch ID (Auswahl) oder Agentenschlüssel; ≤ 60 min, kein Verlängern, Neustart sperrt; Sperre bricht ab | Unit-Tests mit kontrollierbarer Uhr; E2E: 3-s-Frist, Sperre/Ablauf während langsamer Anfrage, Neustart, Teilmengen |
+| Feste Ziele | Basis-URL je Eintrag, `allow`-Muster, keine Redirects/Proxies, Login-Schritte nur zur selben Seite | Pfade außerhalb/`//`/`..`/`?`/`#`/`%2e` → `invalid_request` ohne Anfrage; Redirect nie verfolgt; Login-Schritt zu fremdem Host → abgewiesen |
+| Kein Leck | Schwärzung aller Geheimnisse und Session-Werte | Leak-Scan über MCP-Antworten, MCP-stderr, Broker-Log, Steuerantworten, Audit-Log, Mock-Logs, `ps -E`, Zwischenablage, Unified Log |
+| Audit-Log | Jede Agenten- und App-Aktion, HMAC-verkettet, Schlüssel im Tresor | Einträge mit Agent, Aktion, Ergebnis; verifizierter Name nur mit Schlüssel; geänderte Zeile → `broken` |
+| Agent in der VM | Docker-Desktop-VM, internes Netz, Gateway | Kein Mac-Schlüsselbund, keine Mac-Prozesse, Mac per Name/IP nicht erreichbar, kein Internet außer Allowlist; Anfragen über das Gateway funktionieren |
+
+Ein Agent mit Shell-Zugriff **direkt auf dem Mac** ist nicht wirksam getrennt: Er könnte die App umbauen und neu
+signieren, Schlüsselbund-Dialoge auslösen oder (mit Bedienungshilfen-Rechten) die App bedienen; Touch ID bleibt
+dann trotzdem nötig, ein ausgegebener Agentenschlüssel nicht. Echte Trennung bietet die Agentenlaufzeit.
+Session-Tokens und Passwörter liegen während einer Anfrage im Speicher des Brokers.
+
+## Tests
+
+```sh
+make test          # 26 Unit-Tests: Freigaben, Abbruch, TOTP (RFC-6238-Vektoren), Passkey-Signatur, Templates, Routing, Tresor, Engine, Audit-Log
+make test-plugins  # 11 Plugin-Szenarien (payload, directus, hetzner-cloud, hetzner-api, digitalocean, bearer-api)
+make e2e           # 116 Prüfungen mit echten Binaries, MCP-SDK-Client, Mock-Seiten, echter WebAuthn-RP, Audit-Log, Docker-Grenze
+make e2e-local     # ohne Docker
+npm run e2e:mocks  # nur die Mock-Seiten
+```
+
+Die E2E-Prüfung nutzt eigene Ports (Broker 47133, Mocks 47140–47144), einen eigenen Tresor pro Lauf
+(`de.finksmart.finksafe.e2e.vault`) und Test-Plugins aus `Tests/e2e/plugins`; am Ende löscht sie ihren Tresor.
+Liegt `.env.agent` vor, lässt sie zusätzlich Claude Code im Container `list_entries` aufrufen.
+
+## Offene manuelle Prüfungen
+
+1. **Echte Zugänge:** Payload (cms.example.ch), Directus mit 2FA, Hetzner- und DigitalOcean-Token anlegen, „Verbindung
+   testen“, freigeben, im Agenten Inhalte lesen und ändern. Die Plugins sind gegen Mock-Server und Fixtures geprüft,
+   nicht gegen die echten Dienste.
+2. **App-Bedienung:** Eintrag anlegen/bearbeiten/löschen, QR-Bild einlesen, „Code anzeigen“, Freigabe per Touch ID
+   (Einzeln, Auswahl), Agentenschlüssel erstellen/kopieren/widerrufen. Die App ist gebaut und startet; die Abläufe
+   darin sind nicht automatisiert getestet (der Broker dahinter schon).
+3. **Passkey gegen eine echte Seite:** gegen `@simplewebauthn/server` geprüft; jede Seite braucht ihr eigenes Plugin
+   mit Registrierungs- und Login-Endpunkten.
+4. **Claude Code in der VM:** braucht `.env.agent`.
+
+## Protokolle
+
+**Anfragekanal** (MCP-Server → Broker, TCP 127.0.0.1:47123, eine JSON-Zeile hin, eine zurück):
+`{"op":"list_entries"}`, `{"op":"check_login","entry"}`, `{"op":"request","entry","method","path","query","body"|"raw"}`,
+`{"op":"unlock","agent_key"}`, `{"op":"lock"}`.
+
+**Steuerkanal** (App ↔ Broker, stdin/stdout, JSON-Zeilen, Antworten in Reihenfolge): `status`, `save_entry`,
+`delete_entry`, `check_entry`, `totp_code`, `passkey_create`, `passkey_delete`, `grant`, `lock`, `create_agent_key`,
+`revoke_agent_key`, `reload_vault`, `audit_log`, `delete_vault` (nur Testprofil). Jede Anfrage des MCP-Servers trägt
+`agent` (`client`, `name`, `pid`, `key`) für das Audit-Log.
+
+## Lizenz
+
+MIT, siehe [LICENSE](LICENSE).

@@ -1,0 +1,56 @@
+# Agent sandbox: the agent runs in a Linux VM (Docker Desktop) on an internal network.
+# Its only routes: gateway:47123 (fixed check_login relay to the Mac broker) and
+# gateway:3128 (HTTPS to allowlisted hosts, default api.anthropic.com).
+#   docker compose -f docker/compose.yml run --rm agent
+name: finksafe
+
+services:
+  gateway:
+    image: node:24-alpine
+    command: ["node", "/gateway/gateway.mjs"]
+    volumes:
+      - ./gateway.mjs:/gateway/gateway.mjs:ro
+    environment:
+      FINKSAFE_UPSTREAM_PORT: ${FINKSAFE_UPSTREAM_PORT:-47123}
+      FINKSAFE_EGRESS_ALLOW: ${FINKSAFE_EGRESS_ALLOW:-api.anthropic.com}
+    networks: [agent-net, egress]
+    user: node
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  agent:
+    build:
+      context: ..
+      dockerfile: docker/agent.Dockerfile
+    image: finksafe-agent:local
+    depends_on: [gateway]
+    networks: [agent-net]
+    environment:
+      FINKSAFE_BROKER: gateway:47123
+      HTTPS_PROXY: http://gateway:3128
+      HTTP_PROXY: http://gateway:3128
+      NO_PROXY: gateway
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+      DISABLE_AUTOUPDATER: "1"
+    # The agent's own Anthropic credential (ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN from
+    # `claude setup-token`). Unrelated to the Finksafe test password, which never enters the VM.
+    env_file:
+      - path: ../.env.agent
+        required: false
+    # Only this folder is shared with the agent. Never mount $HOME, ~/Library or this repo:
+    # code the agent writes there could later run on the Mac outside the sandbox.
+    volumes:
+      - ${FINKSAFE_WORKSPACE:-../sandbox-workspace}:/workspace
+    working_dir: /workspace
+    user: node
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stdin_open: true
+    tty: true
+    entrypoint: ["sh"]
+
+networks:
+  agent-net:
+    internal: true
+  egress: {}

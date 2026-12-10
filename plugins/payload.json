@@ -1,0 +1,26 @@
+{
+  "id": "payload",
+  "name": "Payload CMS (v3)",
+  "description": "Login über die Payload-REST-API mit E-Mail und Passwort. Danach Inhalte über /api/… pflegen (Seiten, Medien, Collections, Globals).",
+  "fields": [
+    { "key": "url", "label": "Adresse", "type": "url", "required": true, "example": "https://cms.example.ch", "help": "Basis-URL der Payload-Instanz, ohne /admin" },
+    { "key": "collection", "label": "Benutzer-Sammlung", "type": "text", "default": "users", "help": "Slug der Auth-Collection, meist users" },
+    { "key": "email", "label": "E-Mail", "type": "text", "required": true },
+    { "key": "password", "label": "Passwort", "type": "secret", "required": true }
+  ],
+  "base": "{url}",
+  "allow": ["/api/**"],
+  "session": { "ttl": 3600, "expires_at": "{exp}" },
+  "login": [
+    {
+      "name": "login",
+      "method": "POST",
+      "url": "{base}/api/{collection}/login",
+      "json": { "email": "{email}", "password": "{password}" },
+      "expect": [200],
+      "extract": { "token": "json:token", "exp": "json:exp" }
+    }
+  ],
+  "auth": { "headers": { "Authorization": "JWT {token}" } },
+  "check": { "method": "GET", "path": "/api/{collection}/me", "success": [200], "invalid": [401, 403] }
+}

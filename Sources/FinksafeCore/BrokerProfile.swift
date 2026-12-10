@@ -1,0 +1,43 @@
+import Foundation
+
+/// Fixed ports, keychain coordinates and plugin locations. Nothing here comes from MCP.
+public struct BrokerProfile: Sendable {
+    public static let productionBrokerPort: UInt16 = 47123
+    public static let endToEndBrokerPort: UInt16 = 47133
+
+    public let name: String
+    public let brokerPort: UInt16
+    public let vaultService: String
+    public let vaultAccount: String
+    public let pluginDirectories: [URL]
+    /// Production brokers accept control only from the signed Finksafe app that launched them
+    /// and load plugins only from their own signed bundle.
+    public let verifiesParent: Bool
+    public let allowsVaultDeletion: Bool
+
+    /// Finksafe.app/Contents/Resources/plugins, derived from the broker's own location.
+    public static var bundledPlugins: URL? {
+        Bundle.main.executableURL?.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Resources/plugins", isDirectory: true)
+    }
+
+    public static var production: BrokerProfile {
+        BrokerProfile(
+            name: "production", brokerPort: productionBrokerPort,
+            vaultService: "de.finksmart.finksafe.vault", vaultAccount: "default",
+            pluginDirectories: [bundledPlugins].compactMap { $0 },
+            verifiesParent: true, allowsVaultDeletion: false
+        )
+    }
+
+    /// Automated tests: own port and vault item per run; extra plugin directory allowed.
+    public static func endToEnd(runID: String, extraPlugins: URL?) -> BrokerProfile? {
+        guard (1...32).contains(runID.count), runID.allSatisfy({ $0.isASCII && ($0.isLowercase || $0.isNumber) }) else { return nil }
+        return BrokerProfile(
+            name: "e2e", brokerPort: endToEndBrokerPort,
+            vaultService: "de.finksmart.finksafe.e2e.vault", vaultAccount: "e2e-\(runID)",
+            pluginDirectories: [bundledPlugins, extraPlugins].compactMap { $0 },
+            verifiesParent: false, allowsVaultDeletion: true
+        )
+    }
+}

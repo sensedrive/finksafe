@@ -1,0 +1,30 @@
+import AppKit
+import SwiftUI
+
+@main
+struct FinksafeApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @StateObject private var model = AppModel()
+    @StateObject private var updates = UpdateModel()
+
+    var body: some Scene {
+        Window("Finksafe", id: "main") {
+            RootView()
+                .environmentObject(model)
+                .environmentObject(updates)
+                .frame(minWidth: 820, minHeight: 500)
+        }
+        .defaultSize(width: 1000, height: 640)
+        .windowResizability(.contentMinSize)
+        .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Nach Updates suchen …") { Task { await updates.check(manual: true) } }
+                    .disabled(updates.isBusy)
+            }
+        }
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+}

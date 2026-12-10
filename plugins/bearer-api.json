@@ -1,0 +1,14 @@
+{
+  "id": "bearer-api",
+  "name": "API mit Bearer-Token",
+  "description": "Beliebige HTTPS-API mit festem Token im Authorization-Header (Bearer).",
+  "fields": [
+    { "key": "url", "label": "Basis-URL", "type": "url", "required": true, "example": "https://api.example.com/v1" },
+    { "key": "token", "label": "Token", "type": "secret", "required": true },
+    { "key": "check_path", "label": "Pfad für „Verbindung testen“", "type": "text", "default": "/" }
+  ],
+  "base": "{url}",
+  "allow": ["/**"],
+  "auth": { "headers": { "Authorization": "Bearer {token}" } },
+  "check": { "method": "GET", "path": "{check_path}", "success": [200, 204], "invalid": [401, 403] }
+}

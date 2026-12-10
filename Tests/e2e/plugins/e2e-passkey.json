@@ -1,0 +1,35 @@
+{
+  "id": "e2e-passkey",
+  "name": "E2E Passkey",
+  "description": "Testseite der e2e-Suite: Anmeldung per Passkey (WebAuthn), sonst per Passwort.",
+  "fields": [
+    {"key": "url", "label": "Adresse", "type": "url", "required": true, "example": "http://localhost:47143"},
+    {"key": "email", "label": "E-Mail", "type": "text", "required": true},
+    {"key": "password", "label": "Passwort", "type": "secret"},
+    {"key": "passkey", "label": "Passkey", "type": "passkey"}
+  ],
+  "base": "{url}",
+  "allow": ["/api/**"],
+  "session": {"ttl": 900},
+  "login": [
+    {"name": "Passkey-Optionen", "when": "passkey", "method": "POST", "url": "{base}/passkey/login/options",
+     "json": {"email": "{email}"}, "expect": [200], "extract": {"opts": "json:publicKey"}},
+    {"name": "Passkey-Signatur", "when": "passkey",
+     "passkey_assert": {"field": "passkey", "options": "{opts}"}, "as": "assertion"},
+    {"name": "Passkey-Anmeldung", "when": "passkey", "method": "POST", "url": "{base}/passkey/login/verify",
+     "json": {"assertion": "{assertion}"}, "expect": [200], "extract": {"token": "json:token"}},
+    {"name": "Passwort-Anmeldung", "unless": "passkey", "method": "POST", "url": "{base}/login",
+     "json": {"email": "{email}", "password": "{password}"}, "expect": [200], "extract": {"token": "json:token"}}
+  ],
+  "auth": {"headers": {"Authorization": "Bearer {token}"}},
+  "check": {"method": "GET", "path": "/api/me", "success": [200], "invalid": [401, 403]},
+  "passkey_registration": [
+    {"name": "Passwort-Anmeldung", "method": "POST", "url": "{base}/login",
+     "json": {"email": "{email}", "password": "{password}"}, "expect": [200]},
+    {"name": "Registrierungsoptionen", "method": "POST", "url": "{base}/passkey/register/options",
+     "expect": [200], "extract": {"opts": "json:publicKey"}},
+    {"name": "Passkey erzeugen", "passkey_create": {"field": "passkey", "options": "{opts}"}, "as": "credential"},
+    {"name": "Passkey registrieren", "method": "POST", "url": "{base}/passkey/register/verify",
+     "json": {"credential": "{credential}"}, "expect": [200]}
+  ]
+}

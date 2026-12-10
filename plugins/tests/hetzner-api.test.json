@@ -1,0 +1,14 @@
+{
+  "plugin": "hetzner-api",
+  "scenarios": [
+    {
+      "name": "Storage Boxes lesen",
+      "entry": { "token": "FAKE-HETZNER-API-0001" },
+      "exchanges": [
+        { "expect": { "method": "GET", "url": "https://api.hetzner.com/v1/storage_boxes", "headers": { "Authorization": "Bearer FAKE-HETZNER-API-0001" } },
+          "respond": { "status": 200, "json": { "storage_boxes": [] } } }
+      ],
+      "actions": [{ "check": "success" }]
+    }
+  ]
+}

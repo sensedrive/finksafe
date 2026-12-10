@@ -1,0 +1,55 @@
+{
+  "plugin": "payload",
+  "scenarios": [
+    {
+      "name": "Login, Seiten lesen und ändern, Token wird geschwärzt",
+      "entry": { "url": "https://cms.example", "email": "bot@example.com", "password": "FAKE-PAYLOAD-PW-1" },
+      "secrets": ["FAKE-PAYLOAD-PW-1", "FAKE-PAYLOAD-JWT-000000000001"],
+      "exchanges": [
+        {
+          "expect": { "method": "POST", "url": "https://cms.example/api/users/login", "json": { "email": "bot@example.com", "password": "FAKE-PAYLOAD-PW-1" } },
+          "respond": { "status": 200, "json": { "token": "FAKE-PAYLOAD-JWT-000000000001", "exp": 4102444800, "user": { "id": "u1" } } }
+        },
+        {
+          "expect": { "method": "GET", "url": "https://cms.example/api/pages?limit=5", "headers": { "Authorization": "JWT FAKE-PAYLOAD-JWT-000000000001" } },
+          "respond": { "status": 200, "json": { "docs": [{ "id": "p1", "title": "Home" }], "echo": "JWT FAKE-PAYLOAD-JWT-000000000001" } }
+        },
+        {
+          "expect": { "method": "PATCH", "url": "https://cms.example/api/pages/p1", "json": { "title": "Neu" } },
+          "respond": { "status": 200, "json": { "doc": { "id": "p1", "title": "Neu" } } }
+        }
+      ],
+      "actions": [
+        { "request": { "method": "GET", "path": "/api/pages", "query": { "limit": 5 } }, "expect_status": 200 },
+        { "request": { "method": "PATCH", "path": "/api/pages/p1", "body": { "title": "Neu" } }, "expect_status": 200 },
+        { "request": { "method": "GET", "path": "/admin" }, "expect_result": "invalid_request" }
+      ]
+    },
+    {
+      "name": "Falsches Passwort",
+      "entry": { "url": "https://cms.example", "collection": "admins", "email": "bot@example.com", "password": "FAKE-WRONG" },
+      "exchanges": [
+        {
+          "expect": { "method": "POST", "url": "https://cms.example/api/admins/login" },
+          "respond": { "status": 401, "json": { "errors": [{ "message": "The email or password provided is incorrect." }] } }
+        }
+      ],
+      "actions": [{ "check": "invalid_credentials" }]
+    },
+    {
+      "name": "Verbindung testen",
+      "entry": { "url": "https://cms.example", "email": "bot@example.com", "password": "FAKE-PAYLOAD-PW-2" },
+      "exchanges": [
+        {
+          "expect": { "method": "POST", "url": "https://cms.example/api/users/login" },
+          "respond": { "status": 200, "json": { "token": "FAKE-PAYLOAD-JWT-000000000002", "exp": 4102444800 } }
+        },
+        {
+          "expect": { "method": "GET", "url": "https://cms.example/api/users/me", "headers": { "Authorization": "JWT FAKE-PAYLOAD-JWT-000000000002" } },
+          "respond": { "status": 200, "json": { "user": { "id": "u1" } } }
+        }
+      ],
+      "actions": [{ "check": "success" }]
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "plugin": "digitalocean",
+  "scenarios": [
+    {
+      "name": "Droplets auflisten, Konto prüfen",
+      "entry": { "token": "FAKE-DO-TOKEN-0001" },
+      "exchanges": [
+        { "expect": { "method": "GET", "url": "https://api.digitalocean.com/v2/droplets?per_page=20", "headers": { "Authorization": "Bearer FAKE-DO-TOKEN-0001" } },
+          "respond": { "status": 200, "json": { "droplets": [], "meta": { "total": 0 } } } },
+        { "expect": { "method": "GET", "url": "https://api.digitalocean.com/v2/account" },
+          "respond": { "status": 200, "json": { "account": { "status": "active" } } } }
+      ],
+      "actions": [
+        { "request": { "method": "GET", "path": "/droplets", "query": { "per_page": 20 } }, "expect_status": 200 },
+        { "check": "success" }
+      ]
+    }
+  ]
+}

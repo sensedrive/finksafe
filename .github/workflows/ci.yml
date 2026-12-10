@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Swift version
+        run: swift --version
+      - name: Build
+        run: swift build
+      - name: Unit tests
+        run: swift test
+      - name: Plugin tests
+        run: .build/debug/finksafe-plugin-test plugins
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Node dependencies
+        run: npm ci
+      - name: Syntax check
+        run: node --check mcp/finksafe-mcp.mjs && node --check docker/gateway.mjs && node --check docker/agent-check.mjs && node --check Tests/e2e/run.mjs && node --check Tests/e2e/mock-sites.mjs
+      - name: Mock sites
+        run: npm run e2e:mocks

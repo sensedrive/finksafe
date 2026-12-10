@@ -1,0 +1,13 @@
+{
+  "id": "e2e-bearer",
+  "name": "E2E Bearer-API",
+  "description": "Testseite der e2e-Suite: API mit festem Token (steht für Hetzner und DigitalOcean).",
+  "fields": [
+    {"key": "url", "label": "Adresse", "type": "url", "required": true, "example": "http://127.0.0.1:47144"},
+    {"key": "token", "label": "API-Token", "type": "secret", "required": true}
+  ],
+  "base": "{url}",
+  "allow": ["/v1/**", "/v2/**"],
+  "auth": {"headers": {"Authorization": "Bearer {token}"}},
+  "check": {"method": "GET", "path": "/v2/account", "success": [200], "invalid": [401, 403]}
+}

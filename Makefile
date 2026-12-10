@@ -1,0 +1,46 @@
+.PHONY: build test test-plugins e2e e2e-local app install release register sandbox clean
+
+COMPOSE = docker compose -f docker/compose.yml $(if $(wildcard .env),--env-file .env,)
+
+build:
+	scripts/build-app.sh
+
+test:
+	swift test
+
+test-plugins:
+	swift build --product finksafe-plugin-test
+	.build/debug/finksafe-plugin-test plugins
+
+node_modules: package.json
+	npm install --no-audit --no-fund
+	@touch node_modules
+
+e2e: build node_modules
+	node Tests/e2e/run.mjs
+
+e2e-local: build node_modules
+	node Tests/e2e/run.mjs --no-container
+
+app: build
+	open build/Finksafe.app
+
+register:
+	scripts/register-claude.sh
+
+sandbox:
+	mkdir -p sandbox-workspace
+	$(COMPOSE) up -d gateway
+	$(COMPOSE) run --rm agent
+
+install: build
+	-osascript -e 'quit app "Finksafe"'
+	ditto build/Finksafe.app /Applications/Finksafe.app
+	open /Applications/Finksafe.app
+
+# make release VERSION=0.3.0 NOTES="…"
+release:
+	scripts/release.sh $(VERSION) "$(NOTES)"
+
+clean:
+	rm -rf .build build node_modules

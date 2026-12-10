@@ -1,0 +1,12 @@
+{
+  "id": "hetzner-api",
+  "name": "Hetzner API v1 (api.hetzner.com)",
+  "description": "Hetzner API unter api.hetzner.com, z. B. Storage Boxes. API-Token eines Projekts.",
+  "fields": [
+    { "key": "token", "label": "API-Token", "type": "secret", "required": true, "help": "Hetzner Console › Projekt › Security › API Tokens" }
+  ],
+  "base": "https://api.hetzner.com/v1",
+  "allow": ["/**"],
+  "auth": { "headers": { "Authorization": "Bearer {token}" } },
+  "check": { "method": "GET", "path": "/storage_boxes", "success": [200], "invalid": [401, 403] }
+}

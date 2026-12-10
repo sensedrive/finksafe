@@ -1,0 +1,212 @@
+import CryptoKit
+import Foundation
+import Security
+
+public struct VaultEntry: Codable, Sendable, Equatable {
+    public var id: String
+    public var name: String
+    public var plugin: String
+    /// All non-passkey field values, secrets included. TOTP values are stored as canonical otpauth URIs.
+    public var values: [String: String]
+    public var passkeys: [String: StoredPasskey]
+    public var created: Date
+
+    public init(id: String, name: String, plugin: String, values: [String: String], passkeys: [String: StoredPasskey], created: Date) {
+        self.id = id
+        self.name = name
+        self.plugin = plugin
+        self.values = values
+        self.passkeys = passkeys
+        self.created = created
+    }
+}
+
+public struct StoredAgentKey: Codable, Sendable, Equatable {
+    public let id: String
+    public let name: String
+    public let hash: String // hex SHA-256 of the key
+    public let entries: [String]?
+    public let created: Date
+
+    public init(id: String, name: String, hash: String, entries: [String]?, created: Date) {
+        self.id = id
+        self.name = name
+        self.hash = hash
+        self.entries = entries
+        self.created = created
+    }
+}
+
+public struct VaultData: Codable, Sendable, Equatable {
+    public var version = 1
+    public var entries: [VaultEntry] = []
+    public var agentKeys: [StoredAgentKey] = []
+    /// HMAC key of the audit log (base64), created on first use.
+    public var auditKey: String?
+
+    public init() {}
+
+    public func entry(_ reference: String) -> VaultEntry? {
+        entries.first { $0.id == reference } ?? entries.first { $0.name.caseInsensitiveCompare(reference) == .orderedSame }
+    }
+}
+
+extension Vault {
+    /// Key for the audit log chain; created and stored on first use. nil while the vault is unreadable.
+    public func auditKey() -> SymmetricKey? {
+        guard readable else { return nil }
+        if let existing = snapshot().auditKey.flatMap({ Data(base64Encoded: $0) }) { return SymmetricKey(data: existing) }
+        var bytes = Data(count: 32)
+        let count = bytes.count
+        _ = bytes.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, count, $0.baseAddress!) }
+        let created = try? mutate { data -> Data in
+            if let existing = data.auditKey.flatMap({ Data(base64Encoded: $0) }) { return existing }
+            data.auditKey = bytes.base64EncodedString()
+            return bytes
+        }
+        return created.map { SymmetricKey(data: $0) }
+    }
+}
+
+public protocol SecretStore: Sendable {
+    /// nil = nothing stored. Throws when the store refuses access.
+    func load() throws -> Data?
+    func save(_ data: Data) throws
+    func remove() throws
+}
+
+extension KeychainStore: SecretStore {
+    public func load() throws -> Data? { try readPassword() }
+    public func save(_ data: Data) throws { try store(data) }
+    public func remove() throws { try delete(allowUserInteraction: true) }
+}
+
+/// In-memory secret store for tests and the plugin test runner.
+public final class MemoryStore: SecretStore, @unchecked Sendable {
+    private let mutex = NSLock()
+    private var data: Data?
+    public init() {}
+    public func load() throws -> Data? { mutex.withLock { data } }
+    public func save(_ data: Data) throws { mutex.withLock { self.data = data } }
+    public func remove() throws { mutex.withLock { data = nil } }
+    public var raw: Data? { mutex.withLock { data } }
+}
+
+public struct VaultFailure: Error, CustomStringConvertible {
+    public let code: String
+    public init(_ code: String) { self.code = code }
+    public var description: String { code }
+}
+
+/// All secrets in one blob, held by one keychain item that only the broker can read.
+/// If the item exists but is unreadable (e.g. broker re-signed), the vault refuses writes
+/// so nothing gets overwritten; `reload(allowPrompt:)` lets the user grant access again.
+public final class Vault: @unchecked Sendable {
+    private let store: SecretStore
+    private let mutex = NSLock()
+    private var data = VaultData()
+    private(set) public var readable = false
+
+    public init(store: SecretStore) {
+        self.store = store
+        reload()
+    }
+
+    public func reload(allowPrompt: Bool = false) {
+        mutex.withLock {
+            do {
+                let raw: Data?
+                if allowPrompt, let keychain = store as? KeychainStore {
+                    switch keychain.read(allowUserInteraction: true) {
+                    case .found(let value): raw = value
+                    case .notFound: raw = nil
+                    case .denied(let status): throw KeychainStore.Failure(status: status)
+                    }
+                } else {
+                    raw = try store.load()
+                }
+                data = try raw.map { try JSONDecoder.vault.decode(VaultData.self, from: $0) } ?? VaultData()
+                readable = true
+                // Re-save after a prompted read so the item belongs to this broker again.
+                if allowPrompt, raw != nil { try store.save(try JSONEncoder.vault.encode(data)) }
+            } catch {
+                readable = false
+            }
+        }
+    }
+
+    public func snapshot() -> VaultData { mutex.withLock { data } }
+
+    @discardableResult
+    public func mutate<T>(_ body: (inout VaultData) throws -> T) throws -> T {
+        try mutex.withLock {
+            guard readable else { throw VaultFailure("vault_unreadable") }
+            var copy = data
+            let result = try body(&copy)
+            do {
+                try store.save(try JSONEncoder.vault.encode(copy))
+            } catch {
+                throw VaultFailure("keychain_failed")
+            }
+            data = copy
+            return result
+        }
+    }
+
+    public func removeAll() throws {
+        try mutex.withLock {
+            try store.remove()
+            data = VaultData()
+            readable = true
+        }
+    }
+
+    // MARK: agent keys
+
+    public static let agentKeyPrefix = "fsk_"
+
+    public func createAgentKey(name: String, entries: [String]?) throws -> (record: StoredAgentKey, secret: String) {
+        var bytes = Data(count: 32)
+        let count = bytes.count
+        _ = bytes.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, count, $0.baseAddress!) }
+        let secret = Self.agentKeyPrefix + Base64URL.encode(bytes)
+        let record = StoredAgentKey(
+            id: "k" + String(Self.hash(secret).prefix(6)), name: name, hash: Self.hash(secret),
+            entries: entries, created: Date()
+        )
+        try mutate { $0.agentKeys.append(record) }
+        return (record, secret)
+    }
+
+    public func verifyAgentKey(_ secret: String) -> StoredAgentKey? {
+        guard secret.hasPrefix(Self.agentKeyPrefix), secret.count < 200 else { return nil }
+        let hash = Data(Self.hash(secret).utf8)
+        return snapshot().agentKeys.first { constantTimeEquals(Data($0.hash.utf8), hash) }
+    }
+
+    static func hash(_ secret: String) -> String {
+        SHA256.hash(data: Data(secret.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func constantTimeEquals(_ lhs: Data, _ rhs: Data) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        return zip(lhs, rhs).reduce(UInt8(0)) { $0 | ($1.0 ^ $1.1) } == 0
+    }
+}
+
+extension JSONEncoder {
+    static var vault: JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+        return encoder
+    }
+}
+
+extension JSONDecoder {
+    static var vault: JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return decoder
+    }
+}

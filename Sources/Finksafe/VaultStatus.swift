@@ -1,0 +1,231 @@
+import Foundation
+
+/// Snapshot of the broker's `status` reply. The app never receives secret values, only whether they are set.
+struct VaultStatus {
+    var plugins: [Plugin] = []
+    var entries: [Entry] = []
+    var grants: [Grant] = []
+    var agentKeys: [AgentKey] = []
+    var lastActivity: LastActivity?
+    /// False when the broker cannot read the vault keychain item (e.g. after a re-signed build).
+    var vaultReadable = true
+
+    static let empty = VaultStatus()
+
+    /// Returns nil unless the reply carries a status (`ok` plus `plugins`/`entries`).
+    init?(reply: [String: Any]) {
+        guard reply["ok"] as? Bool == true, reply["entries"] != nil || reply["plugins"] != nil else { return nil }
+        plugins = (reply["plugins"] as? [[String: Any]] ?? []).compactMap(Plugin.init)
+        entries = (reply["entries"] as? [[String: Any]] ?? []).compactMap(Entry.init)
+        grants = (reply["grants"] as? [[String: Any]] ?? []).compactMap(Grant.init)
+        agentKeys = (reply["agent_keys"] as? [[String: Any]] ?? []).compactMap(AgentKey.init)
+        lastActivity = (reply["last_activity"] as? [String: Any]).flatMap(LastActivity.init)
+        vaultReadable = reply["vault"] as? String != "unreadable"
+    }
+
+    private init() {}
+
+    func plugin(_ id: String) -> Plugin? { plugins.first { $0.id == id } }
+    func entry(_ id: String) -> Entry? { entries.first { $0.id == id } }
+
+    func entryNames(_ ids: [String]?) -> String {
+        guard let ids else { return "Alle Einträge" }
+        if ids.isEmpty { return "Keine Einträge" }
+        return ids.map { entry($0)?.name ?? $0 }.joined(separator: ", ")
+    }
+
+    /// Longest remaining time of any grant covering the entry.
+    func remaining(for entryID: String) -> Int? {
+        grants.filter { $0.entries?.contains(entryID) ?? true }.map(\.remaining).max()
+    }
+
+    var grantedCount: Int { entries.filter(\.granted).count }
+    var maxRemaining: Int? { grants.map(\.remaining).max() }
+}
+
+struct Plugin: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let description: String
+    let hasCheck: Bool
+    let passkeyRegistration: Bool
+    let fields: [PluginField]
+
+    init?(_ dict: [String: Any]) {
+        guard let id = dict["id"] as? String else { return nil }
+        self.id = id
+        name = dict["name"] as? String ?? id
+        description = dict["description"] as? String ?? ""
+        hasCheck = dict["has_check"] as? Bool ?? false
+        passkeyRegistration = dict["passkey_registration"] as? Bool ?? false
+        fields = (dict["fields"] as? [[String: Any]] ?? []).compactMap(PluginField.init)
+    }
+
+    var symbol: String {
+        if id.contains("hetzner") || id.contains("digitalocean") { return "server.rack" }
+        if id.contains("payload") || id.contains("directus") { return "doc.richtext" }
+        return "key"
+    }
+}
+
+struct PluginField: Identifiable, Hashable {
+    enum Kind: String { case text, url, secret, totp, passkey }
+
+    let key: String
+    let label: String
+    let kind: Kind
+    let required: Bool
+    let defaultValue: String?
+    let example: String?
+    let help: String?
+
+    var id: String { key }
+
+    init?(_ dict: [String: Any]) {
+        guard let key = dict["key"] as? String, let kind = Kind(rawValue: dict["type"] as? String ?? "") else { return nil }
+        self.key = key
+        self.kind = kind
+        label = dict["label"] as? String ?? key
+        required = dict["required"] as? Bool ?? false
+        defaultValue = dict["default"] as? String
+        example = dict["example"] as? String
+        help = dict["help"] as? String
+    }
+}
+
+struct Passkey: Hashable {
+    let created: Date?
+    let rpID: String?
+}
+
+struct Entry: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let plugin: String
+    let values: [String: String]
+    let secrets: [String: Bool]
+    /// Every passkey field of the plugin; nil value = no passkey.
+    let passkeys: [String: Passkey?]
+    var granted: Bool
+
+    init?(_ dict: [String: Any]) {
+        guard let id = dict["id"] as? String else { return nil }
+        self.id = id
+        name = dict["name"] as? String ?? id
+        plugin = dict["plugin"] as? String ?? ""
+        values = (dict["values"] as? [String: Any] ?? [:]).compactMapValues { $0 as? String }
+        secrets = (dict["secrets"] as? [String: Any] ?? [:]).compactMapValues { $0 as? Bool }
+        passkeys = (dict["passkeys"] as? [String: Any] ?? [:]).mapValues { value -> Passkey? in
+            guard let info = value as? [String: Any] else { return nil }
+            return Passkey(created: (info["created"] as? String).flatMap(parseDate), rpID: info["rp_id"] as? String)
+        }
+        granted = dict["granted"] as? Bool ?? false
+    }
+
+    /// Main identifier for list rows: host of the first url field, else an e-mail address, else the first text value.
+    func identifier(plugin: Plugin?) -> String? {
+        let fields = plugin?.fields ?? []
+        for field in fields where field.kind == .url {
+            if let value = values[field.key], !value.isEmpty {
+                return URL(string: value)?.host() ?? value
+            }
+        }
+        if let email = values.first(where: { $0.value.contains("@") })?.value { return email }
+        for field in fields where field.kind == .text {
+            if let value = values[field.key], !value.isEmpty { return value }
+        }
+        return nil
+    }
+}
+
+struct Grant: Identifiable, Hashable {
+    let id: String
+    let source: String
+    let entries: [String]?
+    let remaining: Int
+
+    init?(_ dict: [String: Any]) {
+        guard let id = dict["id"] as? String else { return nil }
+        self.id = id
+        source = dict["source"] as? String ?? ""
+        entries = dict["entries"] as? [String]
+        remaining = dict["remaining"] as? Int ?? 0
+    }
+}
+
+struct AgentKey: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let entries: [String]?
+    let created: Date?
+
+    init?(_ dict: [String: Any]) {
+        guard let id = dict["id"] as? String else { return nil }
+        self.id = id
+        name = dict["name"] as? String ?? id
+        entries = dict["entries"] as? [String]
+        created = (dict["created"] as? String).flatMap(parseDate)
+    }
+}
+
+struct LastActivity: Hashable {
+    let label: String
+    let secondsAgo: Int
+
+    init?(_ dict: [String: Any]) {
+        guard let label = dict["label"] as? String else { return nil }
+        self.label = label
+        secondsAgo = dict["seconds_ago"] as? Int ?? 0
+    }
+
+    var text: String {
+        let ago: String
+        switch secondsAgo {
+        case ..<60: ago = "vor \(secondsAgo) s"
+        case ..<3600: ago = "vor \(secondsAgo / 60) min"
+        default: ago = "vor \(secondsAgo / 3600) h"
+        }
+        return "\(label) · \(ago)"
+    }
+}
+
+private func parseDate(_ string: String) -> Date? {
+    let formatter = ISO8601DateFormatter()
+    if let date = formatter.date(from: string) { return date }
+    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return formatter.date(from: string)
+}
+
+func formatClock(_ seconds: Int) -> String {
+    let seconds = max(0, seconds)
+    return String(format: "%d:%02d", seconds / 60, seconds % 60)
+}
+
+func formatDate(_ date: Date?) -> String {
+    guard let date else { return "–" }
+    return date.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened).locale(Locale(identifier: "de_DE")))
+}
+
+/// German text for a broker error or result code.
+func brokerMessage(_ code: String) -> String {
+    switch code {
+    case "unreachable": return "Broker nicht erreichbar."
+    case "vault_unreadable": return "Zugriff nicht erlaubt – der Tresor bleibt unlesbar."
+    case "invalid_entry": return "Eintrag ungültig – bitte Pflichtfelder und Werte prüfen."
+    case "unknown_plugin": return "Unbekanntes Plugin."
+    case "invalid_totp": return "2FA-Schlüssel ungültig – erwartet wird eine otpauth://-Adresse oder Base32."
+    case "keychain_failed": return "Zugriff auf den Schlüsselbund fehlgeschlagen."
+    case "unknown_entry": return "Eintrag nicht gefunden."
+    case "invalid_duration": return "Ungültige Dauer der Freigabe."
+    case "no_registration_flow": return "Dieses Plugin kann keine Passkeys registrieren."
+    case "login_failed": return "Anmeldung bei der Seite fehlgeschlagen."
+    case "registration_failed": return "Passkey-Registrierung fehlgeschlagen."
+    case "invalid_request": return "Ungültige Anfrage."
+    case "not_configured": return "Nicht eingerichtet – Zugangsdaten fehlen."
+    case "unavailable": return "Seite nicht erreichbar oder unerwartete Antwort."
+    case "invalid_credentials": return "Zugangsdaten falsch."
+    case "locked": return "Gesperrt."
+    case "expired": return "Freigabe abgelaufen."
+    default: return "Fehler (\(code))."
+    }
+}
