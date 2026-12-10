@@ -1,0 +1,125 @@
+// Setting up the Fernfreigabe from a terminal (finksafe-cli) when nobody is at the Mac for Touch ID.
+// Every change needs the macOS login password of this user: an agent with a shell on the Mac does not know it,
+// and whoever knows it can already open the login keychain. Three wrong passwords lock this path until restart.
+import FinksafeCore
+import Foundation
+import OpenDirectory
+
+final class AdminGate: @unchecked Sendable {
+    static let maxFailures = 3
+    private let mutex = NSLock()
+    private var failures = 0
+
+    var blocked: Bool { mutex.withLock { failures >= Self.maxFailures } }
+
+    /// Remaining attempts after this failure.
+    func fail() -> Int { mutex.withLock { failures += 1; return max(0, Self.maxFailures - failures) } }
+
+    func succeed() { mutex.withLock { failures = 0 } }
+}
+
+let adminGate = AdminGate()
+/// Test profile only: a fixed password instead of the macOS account (e2e cannot know the real one).
+let testAdminPassword: String? = profile.allowsVaultDeletion ? option("--admin-password") : nil
+
+func verifyLoginPassword(_ password: String) -> Bool {
+    if let testAdminPassword { return password == testAdminPassword }
+    guard !password.isEmpty, password.count <= 1024,
+          let node = try? ODNode(session: ODSession.default(), type: ODNodeType(kODNodeTypeLocalNodes)),
+          let record = try? node.record(withRecordType: kODRecordTypeUsers, name: NSUserName(), attributes: nil)
+    else { return false }
+    return (try? record.verifyPassword(password)) != nil
+}
+
+/// Request-channel op `remote_admin` (see README „Fernfreigabe per Terminal“).
+func remoteAdmin(_ request: JSON, record: (VaultEntry?, String?, String) -> Void) async -> JSON {
+    guard case .string(let action)? = request["action"],
+          ["status", "setup", "enroll", "test_push", "delete_passkey", "disable"].contains(action) else {
+        record(nil, "unbekannte Aktion", "invalid_request")
+        return statusReply("invalid_request")
+    }
+
+    if action == "status" {
+        // Nothing secret: no topic, no token.
+        let settings = vault.snapshot().remote
+        record(nil, "status", "ok")
+        return .object([
+            "status": .string("ok"), "configured": .bool(settings != nil),
+            "host": settings.map { .string($0.host) } ?? .null, "origin": settings.map { .string($0.origin) } ?? .null,
+            "passkeys": .array((settings?.credentials ?? []).map {
+                .object(["id": .string($0.id), "name": .string($0.name), "created": .string(iso.string(from: $0.created))])
+            }),
+            "pending_requests": .number(Double(desk.pending().count)), "admin_blocked": .bool(adminGate.blocked),
+        ])
+    }
+
+    guard !adminGate.blocked else {
+        record(nil, action, "blocked")
+        return statusReply("blocked")
+    }
+    guard case .string(let password)? = request["password"], verifyLoginPassword(password) else {
+        let left = adminGate.fail()
+        try? await Task.sleep(for: .seconds(1))
+        logLine("finksafe-broker", "remote_admin: wrong password (\(left) attempts left)")
+        record(nil, action, "denied")
+        return .object(["status": .string("denied"), "attempts_left": .number(Double(left))])
+    }
+    adminGate.succeed()
+
+    func run(_ op: String, _ params: [String: JSON] = [:]) -> JSON {
+        var object = params
+        object["op"] = .string(op)
+        return handleRemote(op, .object(object)) ?? failure("unknown_op")
+    }
+    func outcome(_ reply: JSON, _ extra: (JSON) -> [String: JSON] = { _ in [:] }) -> JSON {
+        if case .bool(false)? = reply["ok"] {
+            let code = reply["error"]?.text ?? "error"
+            record(nil, action, code)
+            var object: [String: JSON] = ["status": .string(code)]
+            if let detail = reply["detail"] { object["detail"] = detail }
+            return .object(object)
+        }
+        record(nil, action, "ok")
+        return .object(extra(reply).merging(["status": .string("ok")]) { _, new in new })
+    }
+    func remoteSummary() -> [String: JSON] {
+        guard let settings = vault.snapshot().remote else { return [:] }
+        return [
+            "host": .string(settings.host), "origin": .string(settings.origin), "ntfy_server": .string(settings.ntfyServer),
+            "ntfy_topic": .string(settings.ntfyTopic), "ntfy_token_set": .bool(!(settings.ntfyToken ?? "").isEmpty),
+            "passkeys": .number(Double(settings.credentials.count)), "approval_port": .number(Double(profile.approvalPort)),
+        ]
+    }
+
+    switch action {
+    case "setup":
+        let current = vault.snapshot().remote
+        func field(_ key: String) -> JSON? { if case .string(let value)? = request[key], !value.isEmpty { .string(value) } else { nil } }
+        var params: [String: JSON] = [
+            "host": field("host") ?? current.map { .string($0.host) } ?? .string(""),
+            "port": request["port"] ?? .number(Double(current?.port ?? RemoteSettings.defaultPort)),
+            "ntfy_server": field("ntfy_server") ?? .string(current?.ntfyServer ?? RemoteSettings.defaultNtfyServer),
+            "ntfy_topic": field("ntfy_topic") ?? .string(current?.ntfyTopic ?? RemoteSettings.randomTopic()),
+        ]
+        if let token = request["ntfy_token"] { params["ntfy_token"] = token }   // string = set, null = clear, absent = keep
+        return outcome(run("remote_save", params)) { _ in remoteSummary() }
+
+    case "enroll":
+        return outcome(run("remote_enroll")) { reply in
+            ["enroll_url": reply["enroll_url"] ?? .null, "expires_in": reply["expires_in"] ?? .null]
+        }
+
+    case "test_push":
+        // Awaited here: handleRemote would block a cooperative thread (`blocking`) on this async path.
+        guard let settings = vault.snapshot().remote else { return outcome(failure("not_configured")) }
+        let problem = await sendPush(settings, title: "Finksafe: Testnachricht", message: "Push-Nachrichten kommen an.", link: nil)
+        return outcome(problem.map { .object(["ok": .bool(false), "error": .string("push_failed"), "detail": .string($0)]) } ?? .object(["ok": .bool(true)]))
+
+    case "delete_passkey":
+        guard case .string(let id)? = request["id"] else { return statusReply("invalid_request") }
+        return outcome(run("remote_credential_delete", ["id": .string(id)])) { _ in remoteSummary() }
+
+    default: // disable
+        return outcome(run("remote_disable"))
+    }
+}

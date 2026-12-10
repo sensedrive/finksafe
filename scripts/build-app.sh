@@ -34,11 +34,12 @@ APP="build/Finksafe.app"
 rm -rf "$APP" build/bin
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/plugins" build/bin
 cp Resources/Info.plist "$APP/Contents/Info.plist"
-cp "$BIN/Finksafe" "$BIN/finksafe-broker" "$APP/Contents/MacOS/"
+cp "$BIN/Finksafe" "$BIN/finksafe-broker" "$BIN/finksafe-cli" "$APP/Contents/MacOS/"
 cp plugins/*.json "$APP/Contents/Resources/plugins/"
 cp "$BIN/finksafe-plugin-test" "$BIN/finksafe-keychain-probe" build/bin/
 
 codesign --force --sign "$IDENTITY" --options runtime $TIMESTAMP --identifier de.finksmart.finksafe.broker "$APP/Contents/MacOS/finksafe-broker"
+codesign --force --sign "$IDENTITY" --options runtime $TIMESTAMP --identifier de.finksmart.finksafe.cli "$APP/Contents/MacOS/finksafe-cli"
 codesign --force --sign "$IDENTITY" --options runtime $TIMESTAMP --identifier de.finksmart.finksafe "$APP"
 codesign --force --sign - --identifier de.finksmart.finksafe.plugin-test build/bin/finksafe-plugin-test
 codesign --force --sign - --identifier de.finksmart.finksafe.probe build/bin/finksafe-keychain-probe

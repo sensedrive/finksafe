@@ -227,7 +227,7 @@ struct RemoteStatus: Hashable {
         ntfyServer = dict["ntfy_server"] as? String ?? ""
         ntfyTopic = dict["ntfy_topic"] as? String ?? ""
         ntfyTokenSet = dict["ntfy_token_set"] as? Bool ?? false
-        approvalPort = intValue(dict["approval_port"]) ?? 47124
+        approvalPort = intValue(dict["approval_port"]) ?? 47125
         credentials = (dict["credentials"] as? [[String: Any]] ?? []).compactMap(RemoteCredential.init)
     }
 

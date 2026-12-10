@@ -144,8 +144,9 @@ sequenceDiagram
 
 Einrichten in der App unter „Fernfreigabe“:
 1. **Adresse:** „Von Tailscale übernehmen“ (MagicDNS-Name des Macs, HTTPS im Tailnet muss aktiv sein), dann
-   „Tailscale-Weiterleitung einrichten“ – das führt `tailscale serve --bg --https=47124 http://127.0.0.1:47124` aus.
-   Die Freigabeseite ist damit nur im eigenen Tailnet erreichbar.
+   „Tailscale-Weiterleitung einrichten“ – das führt `tailscale serve --bg --https=47124 http://127.0.0.1:47125` aus
+   (Tailnet-Port 47124 → lokaler Port 47125 des Brokers; die beiden müssen verschieden sein, weil `tailscale serve`
+   auf allen Adressen lauscht). Die Freigabeseite ist damit nur im eigenen Tailnet erreichbar.
 2. **ntfy:** Server (Standard `https://ntfy.sh`), zufälliges Thema, optional Zugangstoken; in der ntfy-App auf dem
    iPhone das Thema abonnieren, „Testnachricht senden“.
 3. **Passkey:** „iPhone hinzufügen …“ (Touch ID) zeigt einen QR-Code; auf dem iPhone öffnen und mit Face ID einen
@@ -159,6 +160,23 @@ einmalige Challenge dieser Anfrage. Ablehnen geht ohne Passkey. Alles landet im 
 
 Grenzen: Der Mac muss wach sein und Finksafe laufen. Wer den Link hat, sieht Agent und Eintragsnamen, kann aber ohne
 Passkey nichts freigeben.
+
+### Fernfreigabe per Terminal einrichten
+
+Ohne Zugang zur App (z. B. per SSH über Tailscale) geht die Einrichtung mit dem mitgelieferten `finksafe-cli`. Jede
+Änderung fragt nach deinem **macOS-Anmeldepasswort** – ein Agent mit Shell auf dem Mac kennt es nicht, und wer es
+kennt, kommt ohnehin an den Schlüsselbund. Nach 3 falschen Passwörtern ist der Weg bis zum nächsten App-Start
+gesperrt. Das Passwort nur in einem eigenen Terminal eingeben, nie in einer Agentensitzung.
+
+```sh
+F=/Applications/Finksafe.app/Contents/MacOS/finksafe-cli
+$F remote setup        # Tailscale-Adresse, zufälliges ntfy-Thema, tailscale serve; zeigt das Thema zum Abonnieren
+$F remote test-push    # Testnachricht aufs iPhone
+$F remote enroll       # Link + QR-Code: auf dem iPhone öffnen, „Passkey anlegen“ mit Face ID
+$F remote status       # ohne Passwort: eingerichtet?, Passkeys, offene Anfragen
+```
+
+Weitere Befehle: `remote delete-passkey <id>`, `remote disable`, Optionen siehe `$F --help`.
 
 ## Audit-Log
 
@@ -348,7 +366,7 @@ Session-Tokens und Passwörter liegen während einer Anfrage im Speicher des Bro
 ```sh
 make test          # 44 Unit-Tests: Freigaben, Abbruch, TOTP (RFC-6238-Vektoren), Passkey-Signatur, WebAuthn-Prüfung, Fernfreigabe, Templates, Routing, Tresor, Engine, Audit-Log, Updater
 make test-plugins  # 11 Plugin-Szenarien (payload, directus, hetzner-cloud, hetzner-api, digitalocean, bearer-api)
-make e2e           # 169 Prüfungen mit echten Binaries, MCP-SDK-Client, Mock-Seiten, echter WebAuthn-RP, Fernfreigabe mit Software-Passkey, Audit-Log, Docker-Grenze
+make e2e           # 187 Prüfungen mit echten Binaries, MCP-SDK-Client, Mock-Seiten, echter WebAuthn-RP, Fernfreigabe mit Software-Passkey und Terminal-Einrichtung, Audit-Log, Docker-Grenze
 make e2e-local     # ohne Docker
 npm run e2e:mocks  # nur die Mock-Seiten
 ```
@@ -373,9 +391,10 @@ Liegt `.env.agent` vor, lässt sie zusätzlich Claude Code im Container `list_en
 
 **Anfragekanal** (MCP-Server → Broker, TCP 127.0.0.1:47123, eine JSON-Zeile hin, eine zurück):
 `{"op":"list_entries"}`, `{"op":"check_login","entry"}`, `{"op":"request","entry","method","path","query","body"|"raw"}`,
-`{"op":"unlock","agent_key"}`, `{"op":"request_access","entries","minutes","reason","wait_seconds"|"request_id"}`, `{"op":"lock"}`.
+`{"op":"unlock","agent_key"}`, `{"op":"request_access","entries","minutes","reason","wait_seconds"|"request_id"}`, `{"op":"lock"}`,
+`{"op":"remote_admin","action","password",…}` (nur `finksafe-cli`; nicht über MCP oder Gateway).
 
-**Freigabeseite** (HTTP 127.0.0.1:47124, im Tailnet per `tailscale serve`): `GET /r/<id>`, `POST /r/<id>/options|approve|deny`,
+**Freigabeseite** (HTTP 127.0.0.1:47125, im Tailnet per `tailscale serve` auf :47124): `GET /r/<id>`, `POST /r/<id>/options|approve|deny`,
 `GET /enroll/<token>`, `POST /enroll/<token>/options|finish`.
 
 **Steuerkanal** (App ↔ Broker, stdin/stdout, JSON-Zeilen, Antworten in Reihenfolge): `status`, `save_entry`,

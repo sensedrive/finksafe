@@ -30,7 +30,25 @@ enum ApprovalServer {
     static func start(port: UInt16) -> Bool {
         guard let listener = try? Loopback.listener(port: port) else { return false }
         listener.newConnectionHandler = { serve($0) }
-        return Loopback.start(listener, on: queue)
+        guard Loopback.start(listener, on: queue) else {
+            listener.cancel()
+            return false
+        }
+        return true
+    }
+
+    /// Starts now or, if the port is still taken (e.g. by the previous broker's connections), retries for a minute.
+    static func startEventually(port: UInt16, attempt: Int = 1) {
+        if start(port: port) {
+            if attempt > 1 { logLine("finksafe-broker", "approval pages listening on 127.0.0.1:\(port)") }
+            return
+        }
+        guard attempt < 20 else {
+            logLine("finksafe-broker", "approval pages unavailable: 127.0.0.1:\(port) in use")
+            return
+        }
+        // Not on `queue`: Loopback.start waits for listener events delivered there.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 3) { startEventually(port: port, attempt: attempt + 1) }
     }
 
     // MARK: HTTP/1.1 (one request per connection)
@@ -103,7 +121,10 @@ enum ApprovalServer {
         ]
         for (name, value) in headers.sorted(by: { $0.key < $1.key }) { head += "\(name): \(value)\r\n" }
         head += "\r\n"
-        connection.send(content: Data(head.utf8) + response.body, completion: .contentProcessed { _ in connection.cancel() })
+        // The client closes first (Connection: close), so TIME_WAIT stays on its side and a restarted broker can bind.
+        connection.send(content: Data(head.utf8) + response.body, completion: .contentProcessed { _ in
+            Loopback.closeAfterPeer(connection, on: queue)
+        })
     }
 
     // MARK: routes

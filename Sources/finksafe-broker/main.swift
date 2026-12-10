@@ -198,6 +198,9 @@ func answer(_ request: JSON) async -> JSON {
     case "request_access":
         return await requestAccess(request, actor: actor, record: record)
 
+    case "remote_admin":
+        return await remoteAdmin(request, record: record)
+
     case "lock":
         grants.lock()
         engine.invalidateAll()
@@ -250,9 +253,7 @@ guard Loopback.start(listener, on: serverQueue) else {
     fail("cannot listen on 127.0.0.1:\(profile.brokerPort) (already in use?)", code: 75)
 }
 logLine("finksafe-broker", "profile \(profile.name), \(plugins.count) plugins, vault \(vault.readable ? "ok" : "unreadable"), listening on 127.0.0.1:\(profile.brokerPort), locked")
-if !ApprovalServer.start(port: profile.approvalPort) {
-    logLine("finksafe-broker", "approval pages unavailable: 127.0.0.1:\(profile.approvalPort) in use")
-}
+ApprovalServer.startEventually(port: profile.approvalPort)
 
 // MARK: control channel (app)
 

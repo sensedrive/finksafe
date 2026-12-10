@@ -4,8 +4,9 @@ import Foundation
 public struct BrokerProfile: Sendable {
     public static let productionBrokerPort: UInt16 = 47123
     public static let endToEndBrokerPort: UInt16 = 47133
-    /// Approval pages of the Fernfreigabe (plain HTTP on 127.0.0.1, exposed in the tailnet by `tailscale serve`).
-    public static let productionApprovalPort: UInt16 = 47124
+    /// Approval pages of the Fernfreigabe (plain HTTP on 127.0.0.1, exposed in the tailnet by `tailscale serve` on
+    /// RemoteSettings.defaultPort). Must differ from the tailnet port: tailscale serve listens on *:<that port>.
+    public static let productionApprovalPort: UInt16 = 47125
     public static let endToEndApprovalPort: UInt16 = 47134
 
     public let name: String

@@ -1,8 +1,8 @@
 // End-to-end check of Finksafe v2: the real broker binary, the real MCP server through the official
 // MCP SDK client, and local mock sites (Payload, Directus, form login with CSRF+TOTP, passkey site,
 // bearer API, ntfy). Plays the app's role over the broker's private control pipe and the iPhone's role
-// on the approval page (Fernfreigabe) with a software passkey; Touch ID itself is the only piece not
-// exercised here (manual test, see README).
+// on the approval page (Fernfreigabe) with a software passkey, and the terminal user's role with the real
+// finksafe-cli (Fernfreigabe per Terminal); Touch ID itself is the only piece not exercised here (manual test, see README).
 //   node Tests/e2e/run.mjs [--no-container]
 // Every secret (passwords, tokens, TOTP seeds, agent key) is generated per run and never printed.
 import { spawn, spawnSync } from 'node:child_process';
@@ -20,6 +20,7 @@ import { startNtfyMock } from './ntfy-mock.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '../..');
 const BROKER_BIN = path.join(ROOT, 'build/Finksafe.app/Contents/MacOS/finksafe-broker');
+const CLI_BIN = path.join(ROOT, 'build/Finksafe.app/Contents/MacOS/finksafe-cli');
 const PROBE_BIN = path.join(ROOT, 'build/bin/finksafe-keychain-probe');
 const MCP_SERVER = path.join(ROOT, 'mcp/finksafe-mcp.mjs');
 const PLUGINS_DIR = path.join(ROOT, 'Tests/e2e/plugins');
@@ -38,7 +39,7 @@ const withContainer = !process.argv.includes('--no-container');
 // A real Claude Code session in the VM needs the agent's own credential in .env.agent (never read here).
 const withClaude = withContainer && fs.existsSync(path.join(ROOT, '.env.agent'));
 
-for (const bin of [BROKER_BIN, PROBE_BIN]) {
+for (const bin of [BROKER_BIN, CLI_BIN, PROBE_BIN]) {
   if (!fs.existsSync(bin)) throw new Error(`${bin} missing – run scripts/build-app.sh first`);
 }
 
@@ -62,6 +63,10 @@ const S = {
   bearerRw: secret('BEARERRW'),
   bearerRo: secret('BEARERRO'),
   ntfyToken: secret('NTFY'),
+  cliNtfyToken: secret('NTFYCLI'),
+  // The e2e broker's stand-in for the macOS login password (remote_admin); on its command line by design.
+  adminPassword: secret('ADMIN'),
+  adminWrong: secret('ADMINX'),
 };
 const seeds = {
   directus: base32Encode(crypto.randomBytes(20)),
@@ -74,6 +79,7 @@ const queryMarker = `q${crypto.randomBytes(8).toString('hex')}`;
 const bodyMarker = `b${crypto.randomBytes(8).toString('hex')}`;
 let agentKey = null;
 const remoteSecrets = []; // [label, value]: enrollment tokens and WebAuthn challenges, for the leak scan
+const cliOutput = []; // stdout and stderr of every finksafe-cli run, for the leak scan
 
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'finksafe-e2e-'));
 const logs = {
@@ -123,7 +129,7 @@ class Broker {
     this.#queue = [];
     this.#waiters = [];
     const stderr = fs.openSync(logs.broker, 'a');
-    this.proc = spawn(BROKER_BIN, ['--profile', 'e2e', '--run-id', runId, '--plugins-dir', PLUGINS_DIR, '--audit-file', auditFile], {
+    this.proc = spawn(BROKER_BIN, ['--profile', 'e2e', '--run-id', runId, '--plugins-dir', PLUGINS_DIR, '--audit-file', auditFile, '--admin-password', S.adminPassword], {
       stdio: ['pipe', 'pipe', stderr],
       env: { PATH: '/usr/bin:/bin', HOME: os.homedir() },
     });
@@ -225,6 +231,36 @@ async function claudeSession() {
   }
   return { exit, answer, toolCalls, entries: Array.isArray(listed?.entries) ? listed.entries : null };
 }
+
+/**
+ * Runs the real finksafe-cli against the e2e broker; `input` goes to stdin (for --password-stdin). Detached = its own
+ * session without a controlling terminal, so a password prompt can never reach the terminal running this test.
+ * Async on purpose: the ntfy mock lives in this process and must answer test pushes meanwhile.
+ */
+function cli(args, input = '') {
+  return new Promise((resolve) => {
+    const child = spawn(CLI_BIN, args, {
+      env: { PATH: '/usr/bin:/bin', HOME: os.homedir(), FINKSAFE_BROKER: `127.0.0.1:${BROKER_PORT}` },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      detached: true,
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => (stdout += chunk));
+    child.stderr.on('data', (chunk) => (stderr += chunk));
+    child.stdin.on('error', () => {});
+    child.stdin.end(input);
+    const timer = setTimeout(() => child.kill('SIGKILL'), 60000);
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      cliOutput.push(stdout, stderr);
+      resolve({ code, stdout, stderr });
+    });
+  });
+}
+
+/** Exit code and stderr of a CLI run for failure details (stdout may hold an enrollment link). */
+const cliBrief = (run) => `Exit ${run.code}${run.stderr.trim() ? `: ${run.stderr.trim().slice(0, 160)}` : ''}`;
 
 const broker = new Broker();
 const clients = [];
@@ -1168,6 +1204,122 @@ try {
   record('remote_disable: Fernfreigabe aus, request_access not_configured', status?.ok === true && status.remote === null && reply.status === 'not_configured', outcome(status));
   await broker.send({ op: 'lock' });
 
+  // Fernfreigabe per Terminal: the real finksafe-cli over the request channel (op remote_admin). Every change needs the
+  // login password (here the e2e broker's --admin-password); three wrong ones block the path until the broker restarts.
+  const CLI_TOPIC = 'finksafe-clitopic01';
+  const cliSetup = ['remote', 'setup', '--host', 'localhost', '--port', String(APPROVAL_PORT), '--ntfy-server', remote.ntfy_server, '--ntfy-topic', CLI_TOPIC, '--no-serve'];
+  const password = `${S.adminPassword}\n`;
+  let term = await cli(['remote', 'status']);
+  record('finksafe-cli remote status ohne Einrichtung: „nicht eingerichtet“, Exit 0, ohne Passwort', term.code === 0 && term.stdout.includes('nicht eingerichtet'), cliBrief(term));
+  term = await cli(['--password-stdin', ...cliSetup], password);
+  status = await broker.send({ op: 'status' });
+  record(
+    'finksafe-cli remote setup: Exit 0, Freigabeseite und Thema ausgegeben; Status: eingerichtet, ohne Token und Passkey',
+    term.code === 0 &&
+      term.stdout.includes(`Freigabeseite: ${APPROVAL_ORIGIN}`) &&
+      term.stdout.includes(`Thema: ${CLI_TOPIC}`) &&
+      status?.remote?.host === 'localhost' &&
+      status.remote.origin === APPROVAL_ORIGIN &&
+      status.remote.ntfy_server === remote.ntfy_server &&
+      status.remote.ntfy_topic === CLI_TOPIC &&
+      status.remote.ntfy_token_set === false &&
+      status.remote.credentials?.length === 0,
+    `${cliBrief(term)}, remote ${status?.remote ? 'gesetzt' : 'null'}`,
+  );
+  term = await cli(['--password-stdin', ...cliSetup, '--ntfy-token'], `${S.adminPassword}\n${S.cliNtfyToken}\n`);
+  status = await broker.send({ op: 'status' });
+  record(
+    'finksafe-cli remote setup --ntfy-token: Token aus der zweiten stdin-Zeile gesetzt, nie ausgegeben',
+    term.code === 0 && status?.remote?.ntfy_token_set === true && !`${term.stdout}${term.stderr}`.includes(S.cliNtfyToken),
+    cliBrief(term),
+  );
+  term = await cli(['--password-stdin', 'remote', 'enroll'], password);
+  const cliToken = term.stdout.split(`${APPROVAL_ORIGIN}/enroll/`)[1]?.match(/^[A-Za-z0-9_-]+/)?.[0] ?? null;
+  if (cliToken) remoteSecrets.push(['Einrichtungs-Token (finksafe-cli)', cliToken]);
+  record(`finksafe-cli remote enroll: Einrichtungslink ${APPROVAL_ORIGIN}/enroll/<token>`, term.code === 0 && /^[A-Za-z0-9_-]{16,}$/.test(cliToken ?? ''), cliBrief(term));
+  const cliPhone = softAuthenticator('localhost');
+  reply = cliToken ? await finishEnrollment(cliToken, cliPhone.create(await optionsAt(`/enroll/${cliToken}`)), 'Terminal-iPhone') : null;
+  status = await broker.send({ op: 'status' });
+  record(
+    'Einrichtungslink aus finksafe-cli: Passkey auf der Einrichtungsseite registriert',
+    reply?.status === 'enrolled' && status?.remote?.credentials?.some((credential) => credential.id === cliPhone.id && credential.name === 'Terminal-iPhone') === true,
+    outcome(reply),
+  );
+  pushCount = (await ntfyPushes()).length;
+  term = await cli(['--password-stdin', 'remote', 'test-push'], password);
+  pushes = await ntfyPushes(pushCount + 1);
+  record(
+    'finksafe-cli remote test-push: Push an das Thema, mit dem Token aus dem Setup',
+    term.code === 0 &&
+      pushes.length === pushCount + 1 &&
+      pushes.at(-1).body?.topic === CLI_TOPIC &&
+      pushes.at(-1).body.title === 'Finksafe: Testnachricht' &&
+      pushes.at(-1).authorization === `Bearer ${S.cliNtfyToken}`,
+    `${cliBrief(term)}, ${pushes.length - pushCount} Push`,
+  );
+  term = await cli(['remote', 'status']);
+  record(
+    'finksafe-cli remote status: eingerichtet, Freigabeseite, Passkey mit Name und id, kein Thema',
+    term.code === 0 &&
+      term.stdout.includes('Fernfreigabe: eingerichtet') &&
+      term.stdout.includes(`Freigabeseite: ${APPROVAL_ORIGIN}`) &&
+      term.stdout.includes('Terminal-iPhone') &&
+      term.stdout.includes(`id ${cliPhone.id}`) &&
+      !term.stdout.includes(CLI_TOPIC),
+    cliBrief(term),
+  );
+  term = await cli(['--password-stdin', 'remote', 'delete-passkey', cliPhone.id], password);
+  status = await broker.send({ op: 'status' });
+  record('finksafe-cli remote delete-passkey <id>: Passkey gelöscht', term.code === 0 && status?.remote?.credentials?.length === 0, cliBrief(term));
+  term = await cli(['remote', 'test-push']);
+  record('finksafe-cli ohne Terminal und ohne --password-stdin: Exit 64', term.code === 64 && term.stderr.includes('braucht ein Terminal'), cliBrief(term));
+  pushCount = (await ntfyPushes()).length;
+  const wrongRuns = [];
+  for (let attempt = 0; attempt < 3; attempt += 1) wrongRuns.push(await cli(['--password-stdin', 'remote', 'test-push'], `${S.adminWrong}\n`));
+  record('Falsches Passwort: Exit 1 „Passwort falsch (noch 2 Versuche)“', wrongRuns[0].code === 1 && wrongRuns[0].stderr.includes('Passwort falsch (noch 2 Versuche)'), cliBrief(wrongRuns[0]));
+  record(
+    'Zweites und drittes falsches Passwort: noch 1 Versuch, dann gesperrt; kein Push',
+    wrongRuns[1].code === 1 && wrongRuns[1].stderr.includes('noch 1 Versuch') && wrongRuns[2].code === 1 && wrongRuns[2].stderr.includes('gesperrt') && (await ntfyPushes()).length === pushCount,
+    wrongRuns.slice(1).map(cliBrief).join(' | '),
+  );
+  term = await cli(['--password-stdin', 'remote', 'disable'], password);
+  const blockedStatus = await cli(['remote', 'status']);
+  status = await broker.send({ op: 'status' });
+  record(
+    'Gesperrt: auch das richtige Passwort abgelehnt, Fernfreigabe bleibt; remote status geht und nennt die Sperre',
+    term.code === 1 && term.stderr.includes('gesperrt') && status?.remote?.host === 'localhost' && blockedStatus.code === 0 && blockedStatus.stdout.includes('Terminal-Verwaltung gesperrt'),
+    `${cliBrief(term)}; status ${cliBrief(blockedStatus)}`,
+  );
+  const mcpTools = (await client.listTools()).tools.map((item) => item.name);
+  let mcpAdmin;
+  try {
+    mcpAdmin = await client.callTool({ name: 'remote_admin', arguments: { action: 'status' } });
+    agentVisible.push(JSON.stringify(mcpAdmin));
+  } catch (error) {
+    mcpAdmin = { thrown: String(error.message) };
+  }
+  record(
+    'MCP: kein Werkzeug für remote_admin (tools/list, Aufruf abgelehnt)',
+    !mcpTools.some((name) => /remote|admin/.test(name)) && (mcpAdmin.thrown !== undefined || mcpAdmin.isError === true),
+    mcpAdmin.thrown ?? 'Aufruf nicht abgelehnt',
+  );
+
+  // Restart after many answered page requests: the approval server binds again at once (no TIME_WAIT on its port).
+  for (let index = 0; index < 8; index += 1) await approval('GET', '/static/app.css');
+  await broker.stop();
+  const restartedAt = Date.now();
+  await broker.start();
+  let pageAfterRestart = await approval('GET', '/static/app.css');
+  while (pageAfterRestart.status !== 200 && Date.now() - restartedAt < 5000) {
+    await sleep(100);
+    pageAfterRestart = await approval('GET', '/static/app.css');
+  }
+  const restartMs = Date.now() - restartedAt;
+  record('Neustart nach vielen Seitenaufrufen: Freigabeseite antwortet nach ≤ 5 s wieder', pageAfterRestart.status === 200 && restartMs <= 5000, `HTTP ${pageAfterRestart.status} nach ${restartMs} ms`);
+  term = await cli(['--password-stdin', 'remote', 'disable'], password);
+  status = await broker.send({ op: 'status' });
+  record('Nach dem Neustart: Sperre aufgehoben, finksafe-cli remote disable schaltet aus', term.code === 0 && term.stdout.includes('ausgeschaltet') && status?.remote === null, cliBrief(term));
+
   if (withContainer) {
     const build = await compose(['build', 'agent']);
     record('Agenten-Image gebaut', build.status === 0, build.status === 0 ? '' : build.stderr.slice(-500));
@@ -1213,6 +1365,15 @@ try {
     record('Container: kein direkter Internetzugang', blocked(report.internetDirect), report.internetDirect);
     record('Gateway verwirft fremde Anfragen an den Broker', report.gatewayRelayGarbage?.reply === '');
     record('Egress-Proxy sperrt nicht freigegebene Ziele', /403/.test(report.proxyExampleCom ?? '') && /403/.test(report.proxyHostDockerInternal ?? ''));
+    const relayAdmin = await compose([
+      'exec', '-T', 'gateway', 'node', '-e',
+      `const s = require('net').connect(47123, '127.0.0.1', () => s.write(JSON.stringify({ op: 'remote_admin', action: 'status', agent: { client: 'finksafe-e2e-gateway' } }) + '\\n')); let d = ''; s.on('data', (c) => (d += c)); s.on('error', () => {}); s.on('close', () => console.log(JSON.stringify(d)));`,
+    ]);
+    let relayed = null;
+    try {
+      relayed = JSON.parse(relayAdmin.stdout.trim());
+    } catch {}
+    record('Gateway leitet remote_admin nicht weiter (verworfen)', relayed === '', relayAdmin.stdout.trim().slice(0, 120) || relayAdmin.stderr.slice(-200));
     console.log(`INFO  Egress-Proxy zu api.anthropic.com: ${report.proxyAnthropicApi}`);
     if (withClaude) {
       const session = await claudeSession();
@@ -1270,7 +1431,7 @@ try {
   }
 
   // Audit log: every agent call and app action, newest first, HMAC-chained (contract "Audit log").
-  const AGENT_ACTIONS = new Set(['list_entries', 'check_login', 'request', 'unlock', 'lock', 'request_access']);
+  const AGENT_ACTIONS = new Set(['list_entries', 'check_login', 'request', 'unlock', 'lock', 'request_access', 'remote_admin']);
   const APP_ACTIONS = new Set([
     'grant', 'lock', 'save_entry', 'delete_entry', 'check_entry', 'totp_code', 'passkey_create', 'passkey_delete', 'create_agent_key', 'revoke_agent_key', 'reload_vault',
     'approve_request', 'deny_request', 'request_expired',
@@ -1459,6 +1620,29 @@ try {
       actorSample(sandbox),
     );
   }
+  const adminRecords = records.filter((r) => r.action === 'remote_admin');
+  const byCli = (r) =>
+    r.actor?.kind === 'agent' &&
+    r.actor.name === 'finksafe-cli (Terminal)' &&
+    clientOf(r) === 'finksafe-cli' &&
+    r.actor.verified === false &&
+    r.actor.process === 'finksafe-cli' &&
+    r.actor.via === 'local' &&
+    r.entry === null;
+  const missingAdmin = [
+    ['status', 'ok'], ['setup', 'ok'], ['enroll', 'ok'], ['test_push', 'ok'], ['delete_passkey', 'ok'], ['test_push', 'denied'], ['disable', 'blocked'], ['disable', 'ok'],
+  ].filter(([detail, result]) => !adminRecords.some((r) => r.detail === detail && r.result === result));
+  const auditRaw = fs.existsSync(auditFile) ? fs.readFileSync(auditFile, 'utf8') : '';
+  record(
+    'Audit: remote_admin von finksafe-cli (Terminal), lokal, mit Aktion; ok, 3× denied, blocked; nie das Passwort, nichts über das Gateway',
+    adminRecords.length > 0 &&
+      adminRecords.every(byCli) &&
+      missingAdmin.length === 0 &&
+      adminRecords.filter((r) => r.result === 'denied').length === 3 &&
+      !auditRaw.includes(S.adminPassword) &&
+      !auditRaw.includes(S.adminWrong),
+    missingAdmin.map(([detail, result]) => `fehlt: ${detail} → ${result}`).join('; ') || actorSample(adminRecords.filter((r) => !byCli(r))),
+  );
 
   const seqsOf = (list) => (Array.isArray(list) ? list.map((r) => r.seq).join() : 'keine');
   const byEntry = await auditLog({ entry: E.bearerRo });
@@ -1492,8 +1676,9 @@ try {
     ...mocks.issuedSecrets().map((value, index) => [`Sitzungswert ${index + 1}`, value]),
   ];
   const withKey = agentKey ? [...named, ['Agentenschlüssel', agentKey]] : named;
-  // Agent keys live in the MCP servers' environment on purpose, so ps -E is scanned without them.
-  const keyless = named.filter(([label]) => label !== 'falscher Agentenschlüssel');
+  // Agent keys live in the MCP servers' environment on purpose, and the e2e admin password on the broker's command
+  // line, so ps -E is scanned without them.
+  const keyless = named.filter(([label]) => label !== 'falscher Agentenschlüssel' && label !== 'adminPassword');
   const minutes = Math.ceil((Date.now() - startedAt) / 60000) + 1;
   const leaks = [
     ['MCP-Antworten', agentVisible.join('\n'), withKey, true],
@@ -1504,6 +1689,7 @@ try {
     ['Audit-Protokoll', fs.existsSync(auditFile) ? fs.readFileSync(auditFile, 'utf8') : '', withKey, true],
     ['Prozessargumente und Umgebung (ps -E, ohne Agentenschlüssel)', spawnSync('ps', ['-axwwE', '-o', 'command='], { encoding: 'utf8', maxBuffer: 64 << 20 }).stdout, keyless, true],
     ['Zwischenablage', spawnSync('pbpaste', { encoding: 'utf8' }).stdout ?? '', withKey, false],
+    ['finksafe-cli-Ausgaben', cliOutput.join('\n'), [['adminPassword', S.adminPassword], ['adminWrong', S.adminWrong], ['cliNtfyToken', S.cliNtfyToken]], true],
     [
       'Unified Log (finksafe*, Finksafe, node)',
       spawnSync('log', ['show', '--last', `${minutes}m`, '--style', 'compact', '--predicate', 'process BEGINSWITH "finksafe" OR process == "Finksafe" OR process == "node"'], {
