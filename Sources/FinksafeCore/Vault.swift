@@ -43,6 +43,8 @@ public struct VaultData: Codable, Sendable, Equatable {
     public var agentKeys: [StoredAgentKey] = []
     /// HMAC key of the audit log (base64), created on first use.
     public var auditKey: String?
+    /// Fernfreigabe settings and enrolled passkeys; nil while not configured.
+    public var remote: RemoteSettings?
 
     public init() {}
 

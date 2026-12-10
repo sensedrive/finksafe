@@ -93,7 +93,10 @@ func milliseconds(since start: Date) -> Int { Int(Date().timeIntervalSince(start
 
 let ticker = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "broker.ticker"))
 ticker.schedule(deadline: .now(), repeating: .milliseconds(200))
-ticker.setEventHandler { grants.tick() }
+ticker.setEventHandler {
+    grants.tick()
+    expireRequests()
+}
 ticker.resume()
 
 // MARK: request channel (MCP)
@@ -192,6 +195,9 @@ func answer(_ request: JSON) async -> JSON {
         record(nil, "\(key.name): \(scope == nil ? "alle Einträge" : "\(names.count) Einträge"), 3600 s", "unlocked")
         return .object(["status": .string("unlocked"), "entries": .array(names), "remaining": .number(GrantController.maximumDuration)])
 
+    case "request_access":
+        return await requestAccess(request, actor: actor, record: record)
+
     case "lock":
         grants.lock()
         engine.invalidateAll()
@@ -244,6 +250,9 @@ guard Loopback.start(listener, on: serverQueue) else {
     fail("cannot listen on 127.0.0.1:\(profile.brokerPort) (already in use?)", code: 75)
 }
 logLine("finksafe-broker", "profile \(profile.name), \(plugins.count) plugins, vault \(vault.readable ? "ok" : "unreadable"), listening on 127.0.0.1:\(profile.brokerPort), locked")
+if !ApprovalServer.start(port: profile.approvalPort) {
+    logLine("finksafe-broker", "approval pages unavailable: 127.0.0.1:\(profile.approvalPort) in use")
+}
 
 // MARK: control channel (app)
 
@@ -313,6 +322,7 @@ func statusPayload() -> [String: JSON] {
         "plugins": .array(plugins.values.sorted { $0.name < $1.name }.map { JSON(any: $0.summary) }),
         "entries": .array(entries), "grants": .array(activeGrants), "agent_keys": .array(keys), "last_activity": .null,
     ]
+    payload.merge(remoteStatus()) { _, new in new }
     if let last = lastActivity.snapshot() {
         payload["last_activity"] = .object(["label": .string(last.label), "seconds_ago": .number(Double(last.secondsAgo))])
     }
@@ -569,13 +579,14 @@ func handle(_ request: JSON) -> JSON {
         }
 
     default:
-        return failure("unknown_op")
+        return handleRemote(op, request) ?? failure("unknown_op")
     }
 }
 
 /// App actions in the audit log; names come from the vault state before the action (deletions).
 func auditAppAction(_ request: JSON, _ response: JSON, before: VaultData, started: Date) {
-    guard case .string(let op)? = request["op"], !["status", "audit_log", "delete_vault"].contains(op) else { return }
+    // Approvals and denials write their own records (with the requesting agent).
+    guard case .string(let op)? = request["op"], !["status", "audit_log", "delete_vault", "approve_request", "deny_request"].contains(op) else { return }
     let after = vault.snapshot()
     func entry(_ id: String?) -> (id: String, name: String)? {
         guard let id, let found = after.entries.first(where: { $0.id == id }) ?? before.entries.first(where: { $0.id == id }) else { return nil }
@@ -610,6 +621,13 @@ func auditAppAction(_ request: JSON, _ response: JSON, before: VaultData, starte
         detail = before.agentKeys.first { $0.id == requestID }?.name ?? requestID
     case "lock":
         detail = "alle Freigaben beendet"
+    case "remote_save":
+        detail = request["host"]?.text
+    case "remote_enroll":
+        detail = "Einrichtungslink erstellt"
+    case "remote_credential_delete", "remote_credential_rename":
+        target = nil
+        detail = before.remote?.credentials.first { $0.id == requestID }?.name ?? requestID
     default:
         break
     }

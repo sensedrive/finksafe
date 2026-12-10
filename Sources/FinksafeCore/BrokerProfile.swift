@@ -4,9 +4,13 @@ import Foundation
 public struct BrokerProfile: Sendable {
     public static let productionBrokerPort: UInt16 = 47123
     public static let endToEndBrokerPort: UInt16 = 47133
+    /// Approval pages of the Fernfreigabe (plain HTTP on 127.0.0.1, exposed in the tailnet by `tailscale serve`).
+    public static let productionApprovalPort: UInt16 = 47124
+    public static let endToEndApprovalPort: UInt16 = 47134
 
     public let name: String
     public let brokerPort: UInt16
+    public let approvalPort: UInt16
     public let vaultService: String
     public let vaultAccount: String
     public let pluginDirectories: [URL]
@@ -23,7 +27,7 @@ public struct BrokerProfile: Sendable {
 
     public static var production: BrokerProfile {
         BrokerProfile(
-            name: "production", brokerPort: productionBrokerPort,
+            name: "production", brokerPort: productionBrokerPort, approvalPort: productionApprovalPort,
             vaultService: "de.finksmart.finksafe.vault", vaultAccount: "default",
             pluginDirectories: [bundledPlugins].compactMap { $0 },
             verifiesParent: true, allowsVaultDeletion: false
@@ -34,7 +38,7 @@ public struct BrokerProfile: Sendable {
     public static func endToEnd(runID: String, extraPlugins: URL?) -> BrokerProfile? {
         guard (1...32).contains(runID.count), runID.allSatisfy({ $0.isASCII && ($0.isLowercase || $0.isNumber) }) else { return nil }
         return BrokerProfile(
-            name: "e2e", brokerPort: endToEndBrokerPort,
+            name: "e2e", brokerPort: endToEndBrokerPort, approvalPort: endToEndApprovalPort,
             vaultService: "de.finksmart.finksafe.e2e.vault", vaultAccount: "e2e-\(runID)",
             pluginDirectories: [bundledPlugins, extraPlugins].compactMap { $0 },
             verifiesParent: false, allowsVaultDeletion: true

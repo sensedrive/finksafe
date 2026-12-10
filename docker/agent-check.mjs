@@ -4,7 +4,8 @@
 //   node /opt/finksafe/agent-check.mjs --mcp-only only the MCP calls
 // Env: FINKSAFE_CHECK_ENTRY (entry for the request; none = no request), FINKSAFE_CHECK_PATH
 // (default /v1/servers), FINKSAFE_E2E_BROKER_PORT (e2e broker port, also probed directly),
-// FINKSAFE_AGENT_NAME (agent name for the audit log, handed to the MCP server).
+// FINKSAFE_AGENT_NAME (agent name for the audit log, handed to the MCP server),
+// FINKSAFE_CHECK_ACCESS (entry for request_access with wait_seconds 0; none = no call).
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -52,8 +53,17 @@ async function mcpCheck() {
   const request = entry
     ? await client.callTool({ name: 'request', arguments: { entry, method: 'GET', path: process.env.FINKSAFE_CHECK_PATH || '/v1/servers' } })
     : null;
+  const accessEntry = process.env.FINKSAFE_CHECK_ACCESS;
+  const access = accessEntry
+    ? await client.callTool({ name: 'request_access', arguments: { entries: [accessEntry], minutes: 5, reason: 'Container-Prüfung', wait_seconds: 0 } })
+    : null;
   await client.close();
-  return { tools, list: list.structuredContent ?? null, request: request?.structuredContent ?? null };
+  return {
+    tools,
+    list: list.structuredContent ?? null,
+    request: request?.structuredContent ?? null,
+    access: access?.structuredContent ?? null,
+  };
 }
 
 const report = { mcp: await mcpCheck() };

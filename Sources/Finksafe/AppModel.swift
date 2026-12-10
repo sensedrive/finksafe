@@ -68,6 +68,7 @@ final class AppModel: ObservableObject {
         brokerRunning = false
         brokerText = "beendet – alles gesperrt"
         status.grants = []
+        status.pendingRequests = []
         status.entries = status.entries.map { $0.locked() }
     }
 
@@ -85,15 +86,21 @@ final class AppModel: ObservableObject {
 
     /// Sends one control request. Any reply that carries a status updates `status`.
     func call(_ op: String, _ params: [String: Any] = [:]) async -> Reply {
-        guard let broker else { return .failure("unreachable") }
+        guard let reply = await send(op, params) else { return .failure("unreachable") }
+        guard reply["ok"] as? Bool == true else { return .failure(reply["error"] as? String ?? "unknown") }
+        return .ok(reply)
+    }
+
+    /// Like `call`, but returns the raw reply (also on failure, for fields such as `detail`); nil if unreachable.
+    private func send(_ op: String, _ params: [String: Any]) async -> [String: Any]? {
+        guard let broker else { return nil }
         inFlight += 1
         defer { inFlight -= 1 }
         var message = params
         message["op"] = op
-        guard let reply = await broker.request(message) else { return .failure("unreachable") }
-        guard reply["ok"] as? Bool == true else { return .failure(reply["error"] as? String ?? "unknown") }
+        guard let reply = await broker.request(message) else { return nil }
         if let next = VaultStatus(reply: reply) { status = next }
-        return .ok(reply)
+        return reply
     }
 
     func show(_ text: String, _ tone: Notice.Tone = .info) {
@@ -215,6 +222,82 @@ final class AppModel: ObservableObject {
         report(await call("revoke_agent_key", ["id": key.id]), success: "Schlüssel „\(key.name)“ widerrufen.")
     }
 
+    // MARK: Fernfreigabe
+
+    enum TokenChange {
+        case keep, clear, set(String)
+    }
+
+    /// Touch ID, then `remote_save`. Changing the host drops the passkeys (they are bound to it).
+    func saveRemote(host: String, port: Int, ntfyServer: String, ntfyTopic: String, ntfyToken: TokenChange) async -> Bool {
+        guard await authenticate("Einstellungen der Fernfreigabe sichern") else { return false }
+        var params: [String: Any] = ["host": host, "port": port, "ntfy_server": ntfyServer, "ntfy_topic": ntfyTopic]
+        switch ntfyToken {
+        case .keep: break
+        case .clear: params["ntfy_token"] = NSNull()
+        case .set(let token): params["ntfy_token"] = token
+        }
+        return report(await call("remote_save", params), success: "Fernfreigabe gesichert.")
+    }
+
+    func disableRemote() async {
+        report(await call("remote_disable"), success: "Fernfreigabe ausgeschaltet, Passkeys gelöscht.")
+    }
+
+    /// Touch ID, then `remote_enroll`. Returns the one-time enrollment link and its lifetime in seconds.
+    func enrollRemote() async -> (url: String, expiresIn: Int)? {
+        guard await authenticate("iPhone für die Fernfreigabe hinzufügen") else { return nil }
+        switch await call("remote_enroll") {
+        case .ok(let reply):
+            guard let url = reply["enroll_url"] as? String else {
+                show(brokerMessage("unknown"), .failure)
+                return nil
+            }
+            return (url, intValue(reply["expires_in"]) ?? 600)
+        case .failure(let code):
+            show(remoteMessage(code), .failure)
+            return nil
+        }
+    }
+
+    func deleteRemoteCredential(_ credential: RemoteCredential) async {
+        report(await call("remote_credential_delete", ["id": credential.id]), success: "Passkey „\(credential.name)“ gelöscht.")
+    }
+
+    func renameRemoteCredential(_ credential: RemoteCredential, to name: String) async {
+        report(await call("remote_credential_rename", ["id": credential.id, "name": name]), success: "Passkey umbenannt in „\(name)“.")
+    }
+
+    func testPush() async {
+        guard let reply = await send("remote_test_push", [:]) else {
+            show(brokerMessage("unreachable"), .failure)
+            return
+        }
+        if reply["ok"] as? Bool == true {
+            show("Testnachricht gesendet – sie sollte gleich auf dem iPhone erscheinen.", .success)
+            return
+        }
+        let code = reply["error"] as? String ?? "unknown"
+        let detail = (reply["detail"] as? String).map { " (\($0))" } ?? ""
+        show(code == "push_failed" ? "Testnachricht fehlgeschlagen\(detail)." : remoteMessage(code), .failure)
+    }
+
+    /// Touch ID naming agent and entries, then `approve_request`.
+    func approveRequest(_ request: PendingRequest) async {
+        guard await authenticate(remoteGrantReason(request)) else { return }
+        report(await call("approve_request", ["id": request.id]),
+               success: "Freigegeben für \(request.agentName) · \(request.minutes) Min.")
+    }
+
+    func denyRequest(_ request: PendingRequest) async {
+        report(await call("deny_request", ["id": request.id]), success: "Anfrage von \(request.agentName) abgelehnt.")
+    }
+
+    /// `not_configured` here means the Fernfreigabe, not an entry's credentials.
+    private func remoteMessage(_ code: String) -> String {
+        code == "not_configured" ? "Fernfreigabe nicht eingerichtet – zuerst die Einstellungen sichern." : brokerMessage(code)
+    }
+
     @discardableResult
     private func report(_ reply: Reply, success: String) -> Bool {
         switch reply {
@@ -238,6 +321,13 @@ func grantReason(_ names: [String]?) -> String {
     guard let names else { return "alle Einträge für 60 Minuten freigeben" }
     if names.count <= 3 { return names.map { "„\($0)“" }.joined(separator: ", ") + " für 60 Minuten freigeben" }
     return "\(names.count) Einträge für 60 Minuten freigeben"
+}
+
+/// Reason text for Touch ID when approving a remote request.
+func remoteGrantReason(_ request: PendingRequest) -> String {
+    let names = request.entryNames
+    let what = names.count <= 3 ? names.map { "„\($0)“" }.joined(separator: ", ") : "\(names.count) Einträge"
+    return "\(request.agentName): \(what) für \(request.minutes) Minuten freigeben"
 }
 
 private extension Entry {

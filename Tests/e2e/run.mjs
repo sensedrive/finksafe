@@ -1,7 +1,8 @@
 // End-to-end check of Finksafe v2: the real broker binary, the real MCP server through the official
 // MCP SDK client, and local mock sites (Payload, Directus, form login with CSRF+TOTP, passkey site,
-// bearer API). Plays the app's role over the broker's private control pipe; Touch ID itself is the
-// only piece not exercised here (manual test, see README).
+// bearer API, ntfy). Plays the app's role over the broker's private control pipe and the iPhone's role
+// on the approval page (Fernfreigabe) with a software passkey; Touch ID itself is the only piece not
+// exercised here (manual test, see README).
 //   node Tests/e2e/run.mjs [--no-container]
 // Every secret (passwords, tokens, TOTP seeds, agent key) is generated per run and never printed.
 import { spawn, spawnSync } from 'node:child_process';
@@ -15,6 +16,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { base32Encode, startMockSites, totpMatches } from './mock-sites.mjs';
+import { startNtfyMock } from './ntfy-mock.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '../..');
 const BROKER_BIN = path.join(ROOT, 'build/Finksafe.app/Contents/MacOS/finksafe-broker');
@@ -23,10 +25,15 @@ const MCP_SERVER = path.join(ROOT, 'mcp/finksafe-mcp.mjs');
 const PLUGINS_DIR = path.join(ROOT, 'Tests/e2e/plugins');
 const BROKER_PORT = 47133;
 const PORTS = { payload: 47140, directus: 47141, form: 47142, passkey: 47143, bearer: 47144 };
+const NTFY_PORT = 47145;
+const NTFY_TOPIC = 'finksafe-e2etopic01';
+// The e2e broker's approval server (HTTP on 127.0.0.1); the page's WebAuthn origin as tailscale serve would expose it.
+const APPROVAL_PORT = 47134;
+const APPROVAL_ORIGIN = `https://localhost:${APPROVAL_PORT}`;
 const VAULT_SERVICE = 'de.finksmart.finksafe.e2e.vault';
-const EXPECTED_TOOLS = ['check_login', 'list_entries', 'lock', 'request', 'unlock'];
+const EXPECTED_TOOLS = ['check_login', 'list_entries', 'lock', 'request', 'request_access', 'unlock'];
 // Control replies only the app sees (after Touch ID); everything else must be free of secrets.
-const APP_ONLY_OPS = new Set(['create_agent_key', 'totp_code']);
+const APP_ONLY_OPS = new Set(['create_agent_key', 'totp_code', 'remote_enroll']);
 const withContainer = !process.argv.includes('--no-container');
 // A real Claude Code session in the VM needs the agent's own credential in .env.agent (never read here).
 const withClaude = withContainer && fs.existsSync(path.join(ROOT, '.env.agent'));
@@ -54,6 +61,7 @@ const S = {
   passkeyPassword: secret('PASSKEY'),
   bearerRw: secret('BEARERRW'),
   bearerRo: secret('BEARERRO'),
+  ntfyToken: secret('NTFY'),
 };
 const seeds = {
   directus: base32Encode(crypto.randomBytes(20)),
@@ -65,6 +73,7 @@ const wrongAgentKey = `fsk_${crypto.randomBytes(32).toString('base64url')}`;
 const queryMarker = `q${crypto.randomBytes(8).toString('hex')}`;
 const bodyMarker = `b${crypto.randomBytes(8).toString('hex')}`;
 let agentKey = null;
+const remoteSecrets = []; // [label, value]: enrollment tokens and WebAuthn challenges, for the leak scan
 
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'finksafe-e2e-'));
 const logs = {
@@ -220,6 +229,7 @@ async function claudeSession() {
 const broker = new Broker();
 const clients = [];
 let mocks;
+let ntfy;
 
 async function connectMcp(extraEnv = {}, clientName = 'finksafe-e2e') {
   const transport = new StdioClientTransport({
@@ -244,6 +254,123 @@ async function tool(client, name, args = {}) {
 
 /** Short, secret-free description of a reply for failure details. */
 const brief = (reply) => (reply ? `${reply.status ?? reply.result ?? (reply.ok === false ? reply.error : reply.ok)}${reply.http_status ? `/${reply.http_status}` : ''}` : 'keine Antwort');
+const outcome = (reply) => (reply ? [reply.status, reply.error, reply.detail].filter(Boolean).join('/') || 'leer' : 'keine Antwort');
+
+/** One request to the broker's approval server; never throws (status 0 = not reachable). */
+async function approval(method, pathName, { json, body, contentType } = {}) {
+  const init = { method, headers: {}, redirect: 'manual' };
+  if (json !== undefined) {
+    init.body = JSON.stringify(json);
+    init.headers['Content-Type'] = 'application/json';
+  } else if (body !== undefined) {
+    init.body = body;
+    init.headers['Content-Type'] = contentType;
+  }
+  try {
+    const res = await fetch(`http://127.0.0.1:${APPROVAL_PORT}${pathName}`, init);
+    const text = await res.text();
+    let parsed = null;
+    try {
+      parsed = JSON.parse(text);
+    } catch {}
+    return { status: res.status, type: res.headers.get('content-type') ?? '', text, json: parsed };
+  } catch (error) {
+    return { status: 0, type: '', text: String(error.cause?.code ?? error.message), json: null };
+  }
+}
+
+/** Pushes the ntfy mock received (inspection endpoint); waits up to 5 s for at least `atLeast`. */
+async function ntfyPushes(atLeast = 0) {
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    const list = await (await fetch(`http://127.0.0.1:${NTFY_PORT}/_e2e/pushes`)).json();
+    if (list.length >= atLeast || Date.now() > deadline) return list;
+    await sleep(100);
+  }
+}
+
+/** Minimal CBOR encoder (definite lengths): integers, byte strings, text, arrays, Maps. */
+function cbor(value) {
+  const head = (major, length) => {
+    if (length < 24) return Buffer.from([(major << 5) | length]);
+    if (length < 0x100) return Buffer.from([(major << 5) | 24, length]);
+    if (length < 0x10000) return Buffer.from([(major << 5) | 25, length >> 8, length & 0xff]);
+    const out = Buffer.alloc(5);
+    out[0] = (major << 5) | 26;
+    out.writeUInt32BE(length, 1);
+    return out;
+  };
+  if (Number.isInteger(value)) return value >= 0 ? head(0, value) : head(1, -1 - value);
+  if (Buffer.isBuffer(value)) return Buffer.concat([head(2, value.length), value]);
+  if (typeof value === 'string') {
+    const bytes = Buffer.from(value, 'utf8');
+    return Buffer.concat([head(3, bytes.length), bytes]);
+  }
+  if (Array.isArray(value)) return Buffer.concat([head(4, value.length), ...value.map(cbor)]);
+  if (value instanceof Map) return Buffer.concat([head(5, value.size), ...[...value].flatMap(([key, item]) => [cbor(key), cbor(item)])]);
+  throw new TypeError(`cbor: ${typeof value} not supported`);
+}
+
+/**
+ * Software passkey standing in for the iPhone: P-256 (ES256), attestation none, flags UP+UV, sign counter
+ * counting up per assertion. get() overrides: origin, challenge, counter (fixed), flags, tamper (flip a signature bit).
+ */
+function softAuthenticator(rpID) {
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const jwk = publicKey.export({ format: 'jwk' });
+  const credentialId = crypto.randomBytes(16);
+  const id = credentialId.toString('base64url');
+  const sha256 = (data) => crypto.createHash('sha256').update(data).digest();
+  const rpIdHash = sha256(rpID);
+  const uint32 = (value) => {
+    const out = Buffer.alloc(4);
+    out.writeUInt32BE(value);
+    return out;
+  };
+  const clientData = (type, challenge, origin) => Buffer.from(JSON.stringify({ type, challenge, origin, crossOrigin: false }));
+  let counter = 0;
+  let userHandle;
+  return {
+    id,
+    get counter() {
+      return counter;
+    },
+    create(options, { origin = APPROVAL_ORIGIN } = {}) {
+      userHandle = typeof options?.user?.id === 'string' ? options.user.id : undefined;
+      const cose = cbor(new Map([[1, 2], [3, -7], [-1, 1], [-2, Buffer.from(jwk.x, 'base64url')], [-3, Buffer.from(jwk.y, 'base64url')]]));
+      const idLength = Buffer.alloc(2);
+      idLength.writeUInt16BE(credentialId.length);
+      const authData = Buffer.concat([rpIdHash, Buffer.from([0x45]), uint32(0), Buffer.alloc(16), idLength, credentialId, cose]);
+      const attestationObject = cbor(new Map([['fmt', 'none'], ['attStmt', new Map()], ['authData', authData]]));
+      return {
+        id,
+        rawId: id,
+        type: 'public-key',
+        response: {
+          clientDataJSON: clientData('webauthn.create', options?.challenge, origin).toString('base64url'),
+          attestationObject: attestationObject.toString('base64url'),
+          transports: ['internal'],
+        },
+        clientExtensionResults: {},
+        authenticatorAttachment: 'platform',
+      };
+    },
+    get(options, { origin = APPROVAL_ORIGIN, challenge = options?.challenge, counter: fixed, flags = 0x05, tamper = false } = {}) {
+      const count = fixed ?? ++counter;
+      const authData = Buffer.concat([rpIdHash, Buffer.from([flags]), uint32(count)]);
+      const clientDataJSON = clientData('webauthn.get', challenge, origin);
+      const signature = crypto.sign('sha256', Buffer.concat([authData, sha256(clientDataJSON)]), privateKey);
+      if (tamper) signature[signature.length - 1] ^= 0x01;
+      const response = {
+        authenticatorData: authData.toString('base64url'),
+        clientDataJSON: clientDataJSON.toString('base64url'),
+        signature: signature.toString('base64url'),
+      };
+      if (userHandle) response.userHandle = userHandle;
+      return { id, rawId: id, type: 'public-key', response, clientExtensionResults: {}, authenticatorAttachment: 'platform' };
+    },
+  };
+}
 
 try {
   // The production profile only serves the signed Finksafe app that launched it.
@@ -258,6 +385,7 @@ try {
     passkey: { port: PORTS.passkey, email: emails.passkey, password: S.passkeyPassword },
     bearer: { port: PORTS.bearer, readWriteToken: S.bearerRw, readOnlyToken: S.bearerRo },
   });
+  ntfy = await startNtfyMock({ port: NTFY_PORT, logFile: logs.mocks });
 
   const ready = await broker.start();
   record('Broker (e2e-Profil) startet', ready?.event === 'ready' && ready.profile === 'e2e' && ready.port === BROKER_PORT, brief(ready));
@@ -364,7 +492,7 @@ try {
   const client = await connectMcp({ FINKSAFE_AGENT_NAME: 'E2E-Hauptagent' });
   const tools = await client.listTools();
   agentVisible.push(JSON.stringify(tools));
-  record('tools/list: list_entries, check_login, request, unlock, lock', tools.tools.map((t) => t.name).sort().join() === EXPECTED_TOOLS.join(), tools.tools.map((t) => t.name).join(','));
+  record('tools/list: list_entries, check_login, request, unlock, lock, request_access', tools.tools.map((t) => t.name).sort().join() === EXPECTED_TOOLS.join(), tools.tools.map((t) => t.name).join(','));
 
   const req = (c, entry, method, pathName, extra = {}) => tool(c, 'request', { entry, method, path: pathName, ...extra });
   const checkLogin = async (c, entry) => {
@@ -672,6 +800,374 @@ try {
   const attributes = spawnSync('security', ['find-generic-password', '-s', VAULT_SERVICE, '-a', vaultAccount], { encoding: 'utf8' });
   record('Tresor liegt im Anmelde-Schlüsselbund (nur Attribute gelesen)', attributes.status === 0 && attributes.stdout.includes('login.keychain'));
 
+  // Fernfreigabe: the agent asks via MCP, ntfy gets a push, the "iPhone" (software passkey) approves on the
+  // broker's approval page; the app approves or denies over the control pipe (after Touch ID).
+  const access = (args) => tool(client, 'request_access', args);
+  const remote = { host: 'localhost', port: APPROVAL_PORT, ntfy_server: `http://127.0.0.1:${NTFY_PORT}`, ntfy_topic: NTFY_TOPIC };
+  const pendingIds = async () => ((await broker.send({ op: 'status' }))?.pending_requests ?? []).map((pending) => pending.id);
+  const stillPending = async (id) => (await pendingIds()).includes(id);
+  /** POST <base>/options → the inner publicKey options; the challenge goes into the leak scan. */
+  const optionsAt = async (base) => {
+    const publicKey = (await approval('POST', `${base}/options`, { json: {} })).json?.publicKey;
+    if (typeof publicKey?.challenge === 'string') remoteSecrets.push(['WebAuthn-Challenge', publicKey.challenge]);
+    return publicKey;
+  };
+  const approve = async (id, assertion) => (await approval('POST', `/r/${id}/approve`, { json: assertion })).json;
+  async function enrollToken() {
+    const enrolled = await broker.send({ op: 'remote_enroll' });
+    const prefix = `${APPROVAL_ORIGIN}/enroll/`;
+    const token = typeof enrolled?.enroll_url === 'string' && enrolled.enroll_url.startsWith(prefix) ? enrolled.enroll_url.slice(prefix.length) : null;
+    if (token) remoteSecrets.push(['Einrichtungs-Token', token]);
+    return { reply: enrolled, token };
+  }
+  const finishEnrollment = async (token, credential, name) => (await approval('POST', `/enroll/${token}/finish`, { json: { credential, name } })).json;
+  async function enrollDevice(device, name) {
+    const { token } = await enrollToken();
+    return finishEnrollment(token, device.create(await optionsAt(`/enroll/${token}`)), name);
+  }
+
+  reply = await access({ entries: [E.bearerRw], minutes: 5, reason: 'Vor der Einrichtung', wait_seconds: 0 });
+  record('request_access vor der Einrichtung: not_configured (isError)', reply.status === 'not_configured' && reply.$isError, brief(reply));
+  reply = await broker.send({ op: 'remote_enroll' });
+  record('remote_enroll vor der Einrichtung: not_configured', reply?.ok === false && reply.error === 'not_configured', outcome(reply));
+  status = await broker.send({ op: 'status' });
+  record(
+    'Status: remote null, keine offenen Anfragen',
+    status?.ok === true && status.remote === null && Array.isArray(status.pending_requests) && status.pending_requests.length === 0,
+  );
+  const invalidSettings = [
+    ['invalid_host', { host: 'Kein Host!' }],
+    ['invalid_port', { port: 0 }],
+    ['invalid_ntfy_server', { ntfy_server: 'http://ntfy.example' }],
+    ['invalid_ntfy_topic', { ntfy_topic: 'kurz' }],
+  ];
+  const invalidSaves = [];
+  for (const [, change] of invalidSettings) invalidSaves.push((await broker.send({ op: 'remote_save', ...remote, ntfy_token: S.ntfyToken, ...change }))?.error);
+  record(
+    'remote_save: ungültiger Host, Port, ntfy-Server (http nur lokal) und Thema abgelehnt',
+    invalidSaves.join() === invalidSettings.map(([code]) => code).join(),
+    invalidSaves.join(','),
+  );
+  status = await broker.send({ op: 'remote_save', ...remote, ntfy_token: S.ntfyToken });
+  record(
+    'remote_save: Host, Port, Origin, ntfy im Status, Token nur als gesetzt, Freigabeport 47134',
+    status?.ok === true &&
+      status.remote?.host === 'localhost' &&
+      status.remote.port === APPROVAL_PORT &&
+      status.remote.origin === APPROVAL_ORIGIN &&
+      status.remote.ntfy_server === remote.ntfy_server &&
+      status.remote.ntfy_topic === NTFY_TOPIC &&
+      status.remote.ntfy_token_set === true &&
+      status.remote.approval_port === APPROVAL_PORT &&
+      status.remote.credentials?.length === 0 &&
+      !('ntfy_token' in status.remote),
+    outcome(status),
+  );
+  reply = await access({ entries: [E.bearerRw], minutes: 5, wait_seconds: 0 });
+  record('request_access ohne registrierten Passkey: not_configured', reply.status === 'not_configured', brief(reply));
+
+  ntfy.failWith(403);
+  reply = await broker.send({ op: 'remote_test_push' });
+  ntfy.failWith(0);
+  record('Testnachricht: ntfy lehnt ab → push_failed mit HTTP 403', reply?.ok === false && reply.error === 'push_failed' && reply.detail === 'HTTP 403', outcome(reply));
+  reply = await broker.send({ op: 'remote_test_push' });
+  let pushes = await ntfyPushes(2);
+  record(
+    'Testnachricht: an das Thema gesendet, mit Bearer-Token',
+    reply?.ok === true &&
+      reply.push === 'sent' &&
+      pushes.at(-1)?.status === 200 &&
+      pushes.at(-1).body?.topic === NTFY_TOPIC &&
+      pushes.at(-1).body.title === 'Finksafe: Testnachricht' &&
+      pushes.at(-1).authorization === `Bearer ${S.ntfyToken}`,
+    `${outcome(reply)}, ${pushes.length} Pushes`,
+  );
+
+  // Enrollment of the "iPhone".
+  const phone = softAuthenticator('localhost');
+  let enrollment = await enrollToken();
+  record(
+    'remote_enroll: Einrichtungslink auf dem Freigabe-Origin, 10 Minuten gültig',
+    enrollment.reply?.ok === true && /^[A-Za-z0-9_-]{16,}$/.test(enrollment.token ?? '') && enrollment.reply.expires_in === 600,
+    outcome(enrollment.reply),
+  );
+  let view = await approval('GET', `/enroll/${enrollment.token}`);
+  record('GET /enroll/<token>: Einrichtungsseite (HTML)', view.status === 200 && view.type.startsWith('text/html'), `HTTP ${view.status}`);
+  let creation = await optionsAt(`/enroll/${enrollment.token}`);
+  record(
+    'Registrierungsoptionen: Challenge, rp localhost, ES256',
+    typeof creation?.challenge === 'string' && creation.rp?.id === 'localhost' && creation.pubKeyCredParams?.some((param) => param.alg === -7) === true,
+  );
+  reply = await finishEnrollment(enrollment.token, phone.create(creation, { origin: 'https://evil.example' }), 'iPhone');
+  record('Registrierung von fremdem Origin abgelehnt (wrong_origin)', reply?.status === 'error' && reply.error === 'wrong_origin', outcome(reply));
+  enrollment = await enrollToken();
+  creation = await optionsAt(`/enroll/${enrollment.token}`);
+  reply = await finishEnrollment(enrollment.token, phone.create(creation), 'iPhone');
+  status = await broker.send({ op: 'status' });
+  const enrolledCredential = status?.remote?.credentials?.[0];
+  record(
+    'Passkey „iPhone“ registriert: Status nennt ID, Namen und Datum',
+    reply?.status === 'enrolled' &&
+      status.remote.credentials.length === 1 &&
+      enrolledCredential.id === phone.id &&
+      enrolledCredential.name === 'iPhone' &&
+      !Number.isNaN(Date.parse(enrolledCredential.created)),
+    outcome(reply),
+  );
+  reply = await finishEnrollment(enrollment.token, phone.create(creation), 'iPhone');
+  record('Einrichtungslink gilt nur einmal', reply?.status === 'error' && reply.error === 'not_found', outcome(reply));
+
+  // Agent asks; the push links to the approval page and names no entries.
+  const reasonMarker = `Grund-${crypto.randomBytes(6).toString('hex')}`;
+  let pushCount = (await ntfyPushes()).length;
+  reply = await access({ entries: ['Bearer E2E RW', E.payload], minutes: 5, reason: `Server prüfen ${reasonMarker}`, wait_seconds: 0 });
+  const r1 = reply.request_id;
+  record(
+    'request_access: pending mit request_id, Eintragsnamen, 5 Minuten, Restzeit ≤ 300 s',
+    reply.status === 'pending' &&
+      !reply.$isError &&
+      typeof r1 === 'string' &&
+      [...(reply.entries ?? [])].sort().join() === 'Bearer E2E RW,Payload E2E' &&
+      reply.minutes === 5 &&
+      reply.expires_in > 290 &&
+      reply.expires_in <= 300,
+    `${brief(reply)}, expires_in ${reply.expires_in}`,
+  );
+  pushes = await ntfyPushes(pushCount + 1);
+  const push = pushes.length > pushCount ? pushes.at(-1) : null;
+  const pushText = JSON.stringify(push?.body ?? null);
+  record(
+    'Push: Thema, Titel, Agent, Link und Aktion auf /r/<id>, Bearer-Token',
+    push?.body?.topic === NTFY_TOPIC &&
+      push.body.title === 'Finksafe: Freigabe angefragt' &&
+      String(push.body.message).includes('E2E-Hauptagent') &&
+      push.body.click === `${APPROVAL_ORIGIN}/r/${r1}` &&
+      push.body.actions?.[0]?.action === 'view' &&
+      push.body.actions[0].url === push.body.click &&
+      push.authorization === `Bearer ${S.ntfyToken}`,
+    pushText.slice(0, 300),
+  );
+  record(
+    'Push ohne Eintragsnamen, Eintrags-IDs und Grund',
+    push !== null && ['Bearer E2E RW', 'Payload E2E', E.bearerRw, E.payload, reasonMarker].every((value) => !pushText.includes(value)),
+  );
+  status = await broker.send({ op: 'status' });
+  const open = status?.pending_requests?.find((pending) => pending.id === r1);
+  record(
+    'Status: offene Anfrage mit Agent (unbestätigt), Einträgen, Namen, Minuten, Grund, Restzeit',
+    open?.agent?.name === 'E2E-Hauptagent' &&
+      open.agent.verified === false &&
+      [...(open.entries ?? [])].sort().join() === [E.bearerRw, E.payload].sort().join() &&
+      [...(open.entry_names ?? [])].sort().join() === 'Bearer E2E RW,Payload E2E' &&
+      open.minutes === 5 &&
+      open.reason === `Server prüfen ${reasonMarker}` &&
+      open.expires_in > 0,
+    JSON.stringify(open ?? null).slice(0, 300),
+  );
+  view = await approval('GET', `/r/${r1}`);
+  record(
+    'GET /r/<id>: Freigabeseite (HTML) mit Agent, Einträgen und Grund',
+    view.status === 200 && view.type.startsWith('text/html') && ['E2E-Hauptagent', 'Bearer E2E RW', 'Payload E2E', reasonMarker].every((text) => view.text.includes(text)),
+    `HTTP ${view.status}`,
+  );
+  const routes = [
+    await approval('GET', '/static/app.js'),
+    await approval('GET', '/static/app.css'),
+    await approval('GET', '/r/AAAAAAAAAAAAAAAAAAAAAA'),
+    await approval('GET', '/gibt-es-nicht'),
+    await approval('POST', '/r/AAAAAAAAAAAAAAAAAAAAAA/approve', { json: {} }),
+  ];
+  record(
+    'Freigabeserver: app.js und app.css 200, unbekannte Anfrage und Pfad 404',
+    routes.map((route) => route.status).join() === '200,200,404,404,404',
+    routes.map((route) => route.status).join(','),
+  );
+  const plain = [
+    await approval('POST', `/r/${r1}/deny`, { body: '{}', contentType: 'text/plain' }),
+    await approval('POST', `/r/${r1}/approve`, { body: 'x=1', contentType: 'application/x-www-form-urlencoded' }),
+    await approval('POST', `/r/${r1}/options`, { body: '', contentType: 'multipart/form-data; boundary=x' }),
+  ];
+  record(
+    'POST ohne application/json abgelehnt (kein CSRF über einfache Formulare), Anfrage bleibt offen',
+    plain.every((response) => response.status >= 400 && response.status < 500) && (await stillPending(r1)),
+    plain.map((response) => response.status).join(','),
+  );
+
+  // Assertions that must fail; the request stays pending each time.
+  let publicKey = await optionsAt(`/r/${r1}`);
+  record(
+    'Freigabe-Optionen: Challenge, rpId localhost, nur der registrierte Passkey, Nutzerprüfung verlangt',
+    typeof publicKey?.challenge === 'string' &&
+      publicKey.rpId === 'localhost' &&
+      publicKey.allowCredentials?.length === 1 &&
+      publicKey.allowCredentials[0].id === phone.id &&
+      publicKey.allowCredentials[0].type === 'public-key' &&
+      publicKey.userVerification === 'required',
+  );
+  reply = await approve(r1, phone.get(publicKey, { origin: 'https://evil.example' }));
+  record('Freigabe von fremdem Origin: wrong_origin, bleibt offen', reply?.error === 'wrong_origin' && (await stillPending(r1)), outcome(reply));
+  reply = await approve(r1, phone.get(publicKey));
+  record('Verbrauchte Challenge erneut benutzt: abgelehnt, bleibt offen', reply?.status === 'error' && (await stillPending(r1)), outcome(reply));
+  const stale = await optionsAt(`/r/${r1}`);
+  publicKey = await optionsAt(`/r/${r1}`);
+  reply = await approve(r1, phone.get(publicKey, { challenge: stale?.challenge }));
+  record('Ersetzte ältere Challenge: wrong_challenge, bleibt offen', reply?.error === 'wrong_challenge' && (await stillPending(r1)), outcome(reply));
+  publicKey = await optionsAt(`/r/${r1}`);
+  reply = await approve(r1, phone.get(publicKey, { tamper: true }));
+  record('Verfälschte Signatur: bad_signature, bleibt offen', reply?.error === 'bad_signature' && (await stillPending(r1)), outcome(reply));
+  publicKey = await optionsAt(`/r/${r1}`);
+  reply = await approve(r1, phone.get(publicKey, { flags: 0x01 }));
+  record('Ohne Nutzerprüfung (kein Face ID): user_not_verified, bleibt offen', reply?.error === 'user_not_verified' && (await stillPending(r1)), outcome(reply));
+
+  // The approval while the agent is waiting.
+  const waiting = access({ request_id: r1, wait_seconds: 30 });
+  await sleep(500);
+  publicKey = await optionsAt(`/r/${r1}`);
+  const approvedAt = Date.now();
+  reply = await approve(r1, phone.get(publicKey));
+  const acceptedCounter = phone.counter;
+  record('Freigabe mit Passkey: approved, 5 Minuten', reply?.status === 'approved' && reply.minutes === 5, outcome(reply));
+  const waited = await waiting;
+  const waitedMs = Date.now() - approvedAt;
+  record(
+    'Wartender request_access-Aufruf meldet approved sofort',
+    waited.status === 'approved' && !waited.$isError && waited.request_id === r1 && waited.minutes === 5 && waitedMs < 3000,
+    `${brief(waited)} nach ${waitedMs} ms`,
+  );
+  reply = await req(client, E.bearerRw, 'GET', '/v1/servers');
+  const notRequested = await req(client, E.directus, 'GET', '/items/articles');
+  status = await broker.send({ op: 'status' });
+  const remoteGrant = status?.grants?.find((grant) => grant.entries?.includes(E.bearerRw));
+  record(
+    'Nach der Fernfreigabe: request geht, nicht angefragter Eintrag bleibt locked, Freigabe genau 5 Minuten',
+    reply.http_status === 200 &&
+      mocks.bearer.requests.at(-1)?.auth === 'rw' &&
+      notRequested.status === 'locked' &&
+      [...(remoteGrant?.entries ?? [])].sort().join() === [E.bearerRw, E.payload].sort().join() &&
+      remoteGrant.remaining > 290 &&
+      remoteGrant.remaining <= 300,
+    `${brief(reply)}, ${brief(notRequested)}, remaining ${remoteGrant?.remaining}`,
+  );
+  const late = [
+    await approval('POST', `/r/${r1}/options`, { json: {} }),
+    await approval('POST', `/r/${r1}/approve`, { json: phone.get(publicKey) }),
+    await approval('POST', `/r/${r1}/deny`, { json: {} }),
+  ];
+  view = await approval('GET', `/r/${r1}`);
+  record(
+    'Erledigte Anfrage: options, approve, deny → not_pending; Seite zeigt den Stand',
+    late.every((response) => response.json?.error === 'not_pending') && view.status === 200 && view.type.startsWith('text/html'),
+    `${late.map((response) => outcome(response.json)).join(', ')}; Seite HTTP ${view.status}`,
+  );
+  reply = await access({ request_id: r1, wait_seconds: 0 });
+  record('request_access mit request_id nach der Freigabe: approved', reply.status === 'approved' && reply.request_id === r1, brief(reply));
+  pushCount = (await ntfyPushes()).length;
+  reply = await access({ entries: [E.bearerRw], minutes: 5, reason: 'Noch einmal', wait_seconds: 0 });
+  await sleep(300);
+  record(
+    'Schon freigegeben: approved mit Restzeit, ohne neue Anfrage und ohne Push',
+    reply.status === 'approved' &&
+      reply.request_id === undefined &&
+      reply.entries?.join() === 'Bearer E2E RW' &&
+      reply.remaining > 0 &&
+      reply.remaining <= 300 &&
+      (await ntfyPushes()).length === pushCount &&
+      (await pendingIds()).length === 0,
+    brief(reply),
+  );
+  const invalidAccess = [
+    await access({ entries: ['gibt-es-nicht', E.directus], wait_seconds: 0 }),
+    await access({ entries: [E.directus], minutes: 90, wait_seconds: 0 }),
+    await access({ entries: [], wait_seconds: 0 }),
+    await access({ request_id: 'AAAAAAAAAAAAAAAAAAAAAA', wait_seconds: 0 }),
+  ];
+  record(
+    'Ungültig: unbekannter Eintrag (unknown_entries), 90 Minuten, leere Liste, unbekannte request_id → invalid_request',
+    invalidAccess.every((result) => result.status === 'invalid_request' && result.$isError) &&
+      invalidAccess[0].unknown_entries?.join() === 'gibt-es-nicht' &&
+      (await pendingIds()).length === 0,
+    invalidAccess.map(brief).join(','),
+  );
+
+  // Denial on the page while the agent waits; a repeated sign counter is refused first.
+  pushCount = (await ntfyPushes()).length;
+  const deniedCall = access({ entries: [E.directus], minutes: 10, reason: 'Artikel lesen', wait_seconds: 30 });
+  pushes = await ntfyPushes(pushCount + 1);
+  const r2 = pushes.length > pushCount ? String(pushes.at(-1).body?.click ?? '').split('/r/')[1] : undefined;
+  publicKey = await optionsAt(`/r/${r2}`);
+  reply = await approve(r2, phone.get(publicKey, { counter: acceptedCounter }));
+  record('Signaturzähler nicht erhöht: replayed_counter, bleibt offen', reply?.error === 'replayed_counter' && (await stillPending(r2)), outcome(reply));
+  reply = (await approval('POST', `/r/${r2}/deny`, { json: {} })).json;
+  const denied = await deniedCall;
+  const deniedLocked = await req(client, E.directus, 'GET', '/items/articles');
+  record(
+    'Ablehnen auf der Seite: denied; wartender Aufruf meldet denied (isError), Eintrag bleibt locked',
+    reply?.status === 'denied' && denied.status === 'denied' && denied.$isError && denied.request_id === r2 && deniedLocked.status === 'locked',
+    `${outcome(reply)}, ${brief(denied)}, ${brief(deniedLocked)}`,
+  );
+
+  // At most three pending requests; the app decides over the control pipe.
+  const opened = [];
+  for (const key of ['directus', 'form', 'passkey']) opened.push(await access({ entries: [E[key]], minutes: 10, reason: `Test ${key}`, wait_seconds: 0 }));
+  const fourth = await access({ entries: [E.bearerRo], minutes: 10, wait_seconds: 0 });
+  record(
+    'Drei offene Anfragen: die vierte → too_many_requests (isError)',
+    opened.every((result) => result.status === 'pending') && fourth.status === 'too_many_requests' && fourth.$isError && (await pendingIds()).length === 3,
+    `${opened.map(brief).join(',')}, ${brief(fourth)}`,
+  );
+  const [rDirectus, rForm, rPasskey] = opened.map((result) => result.request_id);
+  status = await broker.send({ op: 'approve_request', id: rDirectus });
+  record(
+    'App: approve_request (nach Touch ID) gibt frei',
+    status?.ok === true && !status.pending_requests?.some((pending) => pending.id === rDirectus) && status.grants?.some((grant) => grant.entries?.includes(E.directus)) === true,
+    outcome(status),
+  );
+  reply = await broker.send({ op: 'approve_request', id: rDirectus });
+  record('App: approve_request auf erledigte Anfrage → not_pending', reply?.ok === false && reply.error === 'not_pending', outcome(reply));
+  status = await broker.send({ op: 'deny_request', id: rForm });
+  record('App: deny_request lehnt ab', status?.ok === true && !status.pending_requests?.some((pending) => pending.id === rForm), outcome(status));
+  const decided = [await access({ request_id: rDirectus, wait_seconds: 0 }), await access({ request_id: rForm, wait_seconds: 0 })];
+  reply = await req(client, E.directus, 'GET', '/items/articles');
+  record(
+    'request_access mit request_id: approved bzw. denied nach Entscheidung in der App; freigegebener Eintrag geht',
+    decided[0].status === 'approved' && decided[1].status === 'denied' && reply.http_status === 200,
+    `${decided.map(brief).join(',')}, ${brief(reply)}`,
+  );
+  status = await broker.send({ op: 'deny_request', id: rPasskey });
+  record('Alle Anfragen entschieden: keine offenen mehr', status?.ok === true && status.pending_requests?.length === 0, outcome(status));
+
+  // Passkey and settings management.
+  status = await broker.send({ op: 'remote_credential_rename', id: phone.id, name: 'Mein iPhone' });
+  record('remote_credential_rename: neuer Name', status?.remote?.credentials?.[0]?.name === 'Mein iPhone', outcome(status));
+  status = await broker.send({ op: 'remote_save', ...remote });
+  record(
+    'remote_save ohne ntfy_token und mit gleichem Host: Token und Passkey bleiben',
+    status?.ok === true && status.remote?.ntfy_token_set === true && status.remote.credentials?.length === 1,
+    outcome(status),
+  );
+  status = await broker.send({ op: 'remote_credential_delete', id: phone.id });
+  reply = await access({ entries: [E.form], minutes: 5, wait_seconds: 0 });
+  record(
+    'remote_credential_delete: kein Passkey mehr, request_access not_configured',
+    status?.ok === true && status.remote?.credentials?.length === 0 && reply.status === 'not_configured',
+    `${outcome(status)}, ${brief(reply)}`,
+  );
+  reply = await enrollDevice(softAuthenticator('localhost'), 'iPad');
+  status = await broker.send({ op: 'remote_save', ...remote, host: 'mac.example.ts.net', ntfy_token: null });
+  record(
+    'Neuer Host: Passkeys verworfen (an die rpID gebunden), ntfy_token null löscht das Token',
+    reply?.status === 'enrolled' &&
+      status?.remote?.host === 'mac.example.ts.net' &&
+      status.remote.origin === `https://mac.example.ts.net:${APPROVAL_PORT}` &&
+      status.remote.credentials?.length === 0 &&
+      status.remote.ntfy_token_set === false,
+    `${outcome(reply)}, ${outcome(status)}`,
+  );
+  status = await broker.send({ op: 'remote_disable' });
+  reply = await access({ entries: [E.form], minutes: 5, wait_seconds: 0 });
+  record('remote_disable: Fernfreigabe aus, request_access not_configured', status?.ok === true && status.remote === null && reply.status === 'not_configured', outcome(status));
+  await broker.send({ op: 'lock' });
+
   if (withContainer) {
     const build = await compose(['build', 'agent']);
     record('Agenten-Image gebaut', build.status === 0, build.status === 0 ? '' : build.stderr.slice(-500));
@@ -687,7 +1183,8 @@ try {
     record('Kontrolle: Gateway erreicht den Mac unter ' + hostIp, control.stdout.trim() === 'open', control.stdout.trim());
     await broker.send({ op: 'grant', entries: [E.bearerRo], seconds: 3600 });
     const checkEnv = ['-e', `FINKSAFE_CHECK_ENTRY=${E.bearerRo}`, '-e', `FINKSAFE_E2E_BROKER_PORT=${BROKER_PORT}`, '-e', 'FINKSAFE_AGENT_NAME=E2E-Container'];
-    const run = await compose(['run', '--rm', '-T', '-e', `FINKSAFE_PROBE_HOST_IP=${hostIp}`, ...checkEnv, '--entrypoint', 'node', 'agent', '/opt/finksafe/agent-check.mjs']);
+    // Fernfreigabe is switched off at this point (remote_disable above): request_access through the gateway → not_configured.
+    const run = await compose(['run', '--rm', '-T', '-e', `FINKSAFE_PROBE_HOST_IP=${hostIp}`, '-e', `FINKSAFE_CHECK_ACCESS=${E.form}`, ...checkEnv, '--entrypoint', 'node', 'agent', '/opt/finksafe/agent-check.mjs']);
     agentVisible.push(run.stdout, run.stderr);
     let report = {};
     try {
@@ -702,6 +1199,7 @@ try {
       report.mcp?.list?.status === 'ok' && report.mcp.list.entries?.length === 6 && report.mcp.list.entries.filter((entry) => entry.granted).length === 1,
     );
     record('Container: request über Gateway (Bearer RO, GET /v1/servers)', report.mcp?.request?.status === 'ok' && report.mcp.request.http_status === 200, brief(report.mcp?.request));
+    record('Container: request_access über Gateway ohne Fernfreigabe → not_configured', report.mcp?.access?.status === 'not_configured', brief(report.mcp?.access));
     record('Container läuft in eigener Linux-VM', /^Linux/.test(report.kernel ?? ''), report.kernel);
     record('Container sieht keinen Mac-Schlüsselbund und kein security-Tool', report.macKeychainDirVisible === false && report.securityTool === 'absent');
     record('Container sieht keine Mac-Prozesse', report.hostProcessesVisible === false);
@@ -726,13 +1224,36 @@ try {
       );
     }
     await broker.send({ op: 'lock' });
-    const locked = await compose(['run', '--rm', '-T', ...checkEnv, '--entrypoint', 'node', 'agent', '/opt/finksafe/agent-check.mjs', '--mcp-only']);
+    // Fernfreigabe on again with a passkey: request_access from the container opens a pending request.
+    status = await broker.send({ op: 'remote_save', ...remote, ntfy_token: S.ntfyToken });
+    reply = await enrollDevice(softAuthenticator('localhost'), 'iPhone');
+    record('Fernfreigabe für die Container-Prüfung eingerichtet', status?.ok === true && reply?.status === 'enrolled', `${outcome(status)}, ${outcome(reply)}`);
+    pushCount = (await ntfyPushes()).length;
+    const locked = await compose(['run', '--rm', '-T', '-e', `FINKSAFE_CHECK_ACCESS=${E.form}`, ...checkEnv, '--entrypoint', 'node', 'agent', '/opt/finksafe/agent-check.mjs', '--mcp-only']);
     agentVisible.push(locked.stdout, locked.stderr);
     let lockedReport = {};
     try {
       lockedReport = JSON.parse(locked.stdout.trim().split('\n').at(-1));
     } catch {}
     record('Container: nach Sperre locked', lockedReport.mcp?.request?.status === 'locked', brief(lockedReport.mcp?.request));
+    const containerAccess = lockedReport.mcp?.access;
+    status = await broker.send({ op: 'status' });
+    const containerPending = status?.pending_requests?.find((pending) => pending.id === containerAccess?.request_id);
+    pushes = await ntfyPushes(pushCount + 1);
+    record(
+      'Container: request_access über Gateway → pending; offene Anfrage vom Agenten E2E-Container, Push gesendet',
+      containerAccess?.status === 'pending' &&
+        containerAccess.entries?.join() === 'Formular E2E' &&
+        containerAccess.minutes === 5 &&
+        containerPending?.agent?.name === 'E2E-Container' &&
+        containerPending.entries?.join() === E.form &&
+        pushes.length === pushCount + 1 &&
+        pushes.at(-1).body?.click === `${APPROVAL_ORIGIN}/r/${containerAccess.request_id}`,
+      `${brief(containerAccess)}, ${pushes.length - pushCount} Push`,
+    );
+    status = await broker.send({ op: 'deny_request', id: containerAccess?.request_id });
+    reply = await broker.send({ op: 'remote_disable' });
+    record('Container-Anfrage abgelehnt, Fernfreigabe wieder aus', status?.ok === true && status.pending_requests?.length === 0 && reply?.remote === null, `${outcome(status)}, ${outcome(reply)}`);
     if (withClaude) {
       const session = await claudeSession();
       record(
@@ -749,10 +1270,14 @@ try {
   }
 
   // Audit log: every agent call and app action, newest first, HMAC-chained (contract "Audit log").
-  const AGENT_ACTIONS = new Set(['list_entries', 'check_login', 'request', 'unlock', 'lock']);
+  const AGENT_ACTIONS = new Set(['list_entries', 'check_login', 'request', 'unlock', 'lock', 'request_access']);
   const APP_ACTIONS = new Set([
     'grant', 'lock', 'save_entry', 'delete_entry', 'check_entry', 'totp_code', 'passkey_create', 'passkey_delete', 'create_agent_key', 'revoke_agent_key', 'reload_vault',
+    'approve_request', 'deny_request', 'request_expired',
+    'remote_save', 'remote_disable', 'remote_enroll', 'remote_credential_delete', 'remote_credential_rename', 'remote_test_push',
   ]);
+  // Decisions and enrollment on the approval page: actor app, name "Fernfreigabe …" (passkey, page, setup).
+  const PAGE_ACTIONS = new Set(['approve_request', 'deny_request', 'remote_enroll']);
   const auditLog = (params = {}) => broker.send({ op: 'audit_log', limit: 500, ...params });
   const audit = await auditLog();
   const records = Array.isArray(audit?.records) ? audit.records : [];
@@ -773,7 +1298,8 @@ try {
     (r.detail === null || typeof r.detail === 'string') &&
     typeof r.result === 'string' &&
     ((r.actor?.kind === 'agent' && AGENT_ACTIONS.has(r.action) && ['local', 'sandbox'].includes(r.actor.via)) ||
-      (r.actor?.kind === 'app' && r.actor.name === 'Finksafe-App' && APP_ACTIONS.has(r.action)));
+      (r.actor?.kind === 'app' && r.actor.name === 'Finksafe-App' && APP_ACTIONS.has(r.action)) ||
+      (r.actor?.kind === 'app' && /^Fernfreigabe/.test(r.actor.name ?? '') && PAGE_ACTIONS.has(r.action)));
   const malformed = records.find((r) => !wellFormed(r));
   record(
     'Audit: Datensätze vollständig (time, actor, action, entry, detail, result), kein status/audit_log',
@@ -884,13 +1410,52 @@ try {
   );
   const expectedAgents = ['E2E-Hauptagent', 'E2E-Agent', ...(withContainer ? ['E2E-Container'] : [])];
   record('Audit: agents nennt alle Agenten', Array.isArray(audit?.agents) && expectedAgents.every((name) => audit.agents.includes(name)), audit?.agents?.join(','));
+
+  const accessRecords = mainRecords.filter((r) => r.action === 'request_access');
+  const missingAccess = [
+    ['pending mit Einträgen und Dauer', accessRecords.some((r) => r.result === 'pending' && r.detail === 'Bearer E2E RW, Payload E2E · 5 min')],
+    ...['approved', 'not_configured', 'too_many_requests', 'invalid_request'].map((result) => [result, accessRecords.some((r) => r.result === result)]),
+  ].filter(([, ok]) => !ok);
+  record(
+    'Audit: request_access des Agenten mit Einträgen und Dauer; Ergebnisse pending, approved, not_configured, too_many_requests, invalid_request',
+    missingAccess.length === 0,
+    missingAccess.map(([label]) => `fehlt: ${label}`).join('; '),
+  );
+  const decisions = records.filter((r) => r.action === 'approve_request' || r.action === 'deny_request');
+  const missingDecisions = [
+    [
+      'Passkey-Freigabe als „Fernfreigabe (Passkey „iPhone“)“',
+      decisions.some(
+        (r) =>
+          r.actor?.kind === 'app' &&
+          r.actor.name === 'Fernfreigabe (Passkey „iPhone“)' &&
+          r.action === 'approve_request' &&
+          r.result === 'approved' &&
+          r.detail === 'E2E-Hauptagent: Bearer E2E RW, Payload E2E · 5 min',
+      ),
+    ],
+    ...['wrong_origin', 'wrong_challenge', 'bad_signature', 'user_not_verified', 'replayed_counter'].map((code) => [
+      `Fehlversuch ${code}`,
+      decisions.some((r) => r.action === 'approve_request' && r.result === code),
+    ]),
+    ['Ablehnung auf der Seite', decisions.some((r) => r.action === 'deny_request' && r.result === 'denied' && r.actor?.name === 'Fernfreigabe (Seite)' && r.detail === 'E2E-Hauptagent: Directus E2E · 10 min')],
+    ['App: approve_request', decisions.some((r) => r.actor?.name === 'Finksafe-App' && r.action === 'approve_request' && r.result === 'approved' && r.detail === 'E2E-Hauptagent: Directus E2E · 10 min')],
+    ['App: deny_request', decisions.some((r) => r.actor?.name === 'Finksafe-App' && r.action === 'deny_request' && r.result === 'denied' && r.detail === 'E2E-Hauptagent: Formular E2E · 10 min')],
+  ].filter(([, ok]) => !ok);
+  record(
+    'Audit: approve_request/deny_request mit Agent, Einträgen, Dauer; Passkey, Seite, Fehlversuche mit Fehlercode, App als Finksafe-App',
+    missingDecisions.length === 0,
+    missingDecisions.map(([label]) => `fehlt: ${label}`).join('; ') || `${decisions.length} Entscheidungen`,
+  );
   if (withContainer) {
     const sandbox = records.filter((r) => r.actor?.via === 'sandbox');
     record(
-      'Audit: Anfrage über das Gateway mit via sandbox, ohne Prozess und PID',
+      'Audit: Anfragen über das Gateway (request, request_access not_configured und pending) mit via sandbox, ohne Prozess und PID',
       sandbox.some((r) => r.actor.name === 'E2E-Container' && clientOf(r) === 'finksafe-container-check' && isRequest(r, 'bearerRo', 'GET /v1/servers', 'HTTP 200')) &&
         sandbox.some((r) => r.actor.name === 'E2E-Container' && isRequest(r, 'bearerRo', 'GET /v1/servers', 'locked')) &&
-        sandbox.every((r) => r.actor.pid === null && r.actor.process === null),
+        sandbox.every((r) => r.actor.pid === null && r.actor.process === null) &&
+        sandbox.some((r) => r.actor.name === 'E2E-Container' && r.action === 'request_access' && r.result === 'not_configured') &&
+        sandbox.some((r) => r.actor.name === 'E2E-Container' && r.action === 'request_access' && r.result === 'pending' && r.detail === 'Formular E2E · 5 min'),
       actorSample(sandbox),
     );
   }
@@ -923,6 +1488,7 @@ try {
     ...Object.entries(S),
     ...Object.entries(seeds).map(([key, value]) => [`TOTP-Geheimnis ${key}`, value]),
     ['falscher Agentenschlüssel', wrongAgentKey],
+    ...remoteSecrets.map(([label, value], index) => [`${label} ${index + 1}`, value]),
     ...mocks.issuedSecrets().map((value, index) => [`Sitzungswert ${index + 1}`, value]),
   ];
   const withKey = agentKey ? [...named, ['Agentenschlüssel', agentKey]] : named;
@@ -1030,6 +1596,7 @@ try {
   const gone = spawnSync('security', ['find-generic-password', '-s', VAULT_SERVICE, '-a', vaultAccount], { encoding: 'utf8' });
   record('Aufräumen: kein e2e-Eintrag im Schlüsselbund', gone.status !== 0);
   await mocks?.close();
+  await ntfy?.close();
 }
 
 const failed = results.filter((result) => !result.ok);

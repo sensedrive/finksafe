@@ -1,5 +1,5 @@
 // Finksafe gateway: the only container with a route out of the agent network.
-//  :47123  relays one broker request (list_entries, check_login, request, unlock, lock),
+//  :47123  relays one broker request (list_entries, check_login, request, unlock, lock, request_access),
 //          rebuilt from its known fields only, and returns exactly one JSON reply line.
 //          Anything else is dropped.
 //  :3128   HTTPS CONNECT proxy, port 443 only, to hosts in FINKSAFE_EGRESS_ALLOW (exact match).
@@ -46,9 +46,20 @@ function normalize(line) {
     }
     case 'unlock':
       return { op: 'unlock', agent_key: request.agent_key, agent };
+    case 'request_access': {
+      const { entries, minutes, reason, request_id, wait_seconds } = request;
+      return { op: 'request_access', entries, minutes, reason, request_id, wait_seconds, agent };
+    }
     default:
       return null;
   }
+}
+
+/** request_access waits up to wait_seconds (≤ 120) for the human; everything else answers quickly. */
+function timeoutFor(request) {
+  if (request.op !== 'request_access') return TIMEOUT_MS;
+  const wait = Number.isFinite(request.wait_seconds) ? Math.min(Math.max(request.wait_seconds, 0), 120) : 60;
+  return Math.max(TIMEOUT_MS, wait * 1000 + 20000);
 }
 
 function validReply(line) {
@@ -80,10 +91,12 @@ net
         log('dropped malformed broker request');
         return client.destroy();
       }
+      const timeout = timeoutFor(request);
+      client.setTimeout(timeout);
       const replyChunks = [];
       let replySize = 0;
       const upstream = net.connect(UPSTREAM_PORT, UPSTREAM_HOST, () => upstream.write(JSON.stringify(request) + '\n'));
-      upstream.setTimeout(TIMEOUT_MS, () => upstream.destroy());
+      upstream.setTimeout(timeout, () => upstream.destroy());
       const answer = (line) => {
         upstream.destroy();
         client.end(line + '\n');

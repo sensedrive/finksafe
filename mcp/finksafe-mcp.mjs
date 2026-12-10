@@ -5,18 +5,22 @@
 //   request       HTTP request through Finksafe, logged in as the entry (path must be allowed by its plugin)
 //   unlock        grant access with the agent key configured for this server (FINKSAFE_AGENT_KEY)
 //   lock          end all grants
+//   request_access ask the human for entries: ntfy push, approval with Face ID on the iPhone or Touch ID at the Mac
 //
 // Configuration (environment only):
 //   FINKSAFE_BROKER      host:port of the broker (default 127.0.0.1:47123; agent sandbox: gateway:47123)
 //   FINKSAFE_AGENT_KEY   optional agent key (fsk_…) created in the Finksafe app; enables `unlock` and
 //                        makes this agent's name in the Finksafe audit log verified
 //   FINKSAFE_AGENT_NAME  optional display name for the audit log (unverified without a key)
-//   FINKSAFE_TIMEOUT_MS  max wait for a broker answer (default 90000, 1000-180000)
+//   FINKSAFE_TIMEOUT_MS  max wait for a broker answer (default 90000, 1000-180000; request_access waits
+//                        at least wait_seconds + 15 s)
 import net from 'node:net';
 import readline from 'node:readline';
 
 const CHECK_STATUSES = ['success', 'invalid_credentials', 'locked', 'expired', 'unavailable', 'invalid_request'];
 const REQUEST_STATUSES = ['ok', 'locked', 'expired', 'not_configured', 'invalid_request', 'unavailable', 'login_failed'];
+const ACCESS_STATUSES = ['approved', 'pending', 'denied', 'expired', 'not_configured', 'invalid_request', 'too_many_requests', 'unavailable'];
+const DEFAULT_WAIT_SECONDS = 60;
 const PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const SERVER_INFO = { name: 'finksafe', title: 'Finksafe', version: '2.0.0' };
 const MAX_REPLY_BYTES = 16 * 1024 * 1024;
@@ -108,6 +112,50 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
+  {
+    name: 'request_access',
+    title: 'Freigabe beim Menschen anfragen',
+    description:
+      'Bittet den Menschen, Einträge freizugeben (wenn request locked oder expired meldet). Er bekommt eine Push-Nachricht ' +
+      'und gibt auf dem iPhone mit Face ID frei oder am Mac mit Touch ID. entries: ids oder Namen aus list_entries; ' +
+      'minutes: Dauer der Freigabe (1–60, Standard 60); reason: kurz, wofür (wird dem Menschen gezeigt). ' +
+      'Der Aufruf wartet bis zu wait_seconds (0–120, Standard 60) auf die Entscheidung. Antwort status: ' +
+      'approved (freigegeben, jetzt request benutzen), pending (noch offen: erneut mit request_id aufrufen, nicht neu anfragen), ' +
+      'denied (abgelehnt), expired (nach 5 Minuten ohne Entscheidung), not_configured (Fernfreigabe in der App nicht eingerichtet), ' +
+      'invalid_request (unknown_entries nennt unbekannte Einträge), too_many_requests (schon drei offene Anfragen).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        entries: {
+          type: 'array',
+          items: { type: 'string' },
+          minItems: 1,
+          maxItems: 20,
+          description: 'Einträge (id oder Name aus list_entries). Nicht zusammen mit request_id.',
+        },
+        minutes: { type: 'integer', minimum: 1, maximum: 60, description: 'Dauer der Freigabe in Minuten (Standard 60).' },
+        reason: { type: 'string', maxLength: 200, description: 'Wofür du den Zugang brauchst, in einem Satz.' },
+        request_id: { type: 'string', description: 'Statt entries: weiter auf eine offene Anfrage (status pending) warten.' },
+        wait_seconds: { type: 'integer', minimum: 0, maximum: 120, description: 'Wie lange auf die Entscheidung gewartet wird (Standard 60).' },
+      },
+      additionalProperties: false,
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        status: { type: 'string', enum: ACCESS_STATUSES },
+        request_id: { type: 'string' },
+        entries: { type: 'array', items: { type: 'string' } },
+        minutes: { type: 'integer' },
+        expires_in: { type: 'number' },
+        remaining: { type: 'number' },
+        unknown_entries: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['status'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  },
 ];
 
 function parseBroker(value) {
@@ -121,8 +169,8 @@ function parseBroker(value) {
   return { host, port };
 }
 
-/** Sends one JSON request line to the broker; resolves its JSON reply or null. */
-function askBroker(request) {
+/** Sends one JSON request line to the broker; resolves its JSON reply or null (also after `waitMs` without one). */
+function askBroker(request, waitMs = timeoutMs) {
   return new Promise((resolve) => {
     let settled = false;
     const chunks = [];
@@ -134,7 +182,7 @@ function askBroker(request) {
       socket.destroy();
       resolve(reply);
     };
-    socket.setTimeout(timeoutMs, () => finish(null));
+    socket.setTimeout(waitMs, () => finish(null));
     // Audit identity: who runs this MCP server. Only a valid agent key makes the name verified.
     const agent = { client: clientInfo, name: agentName, pid: process.ppid, key: agentKey || null };
     socket.on('connect', () => socket.write(JSON.stringify({ ...request, agent }) + '\n'));
@@ -191,12 +239,31 @@ async function callTool(name, args = {}) {
       const reply = await askBroker({ op: 'lock' });
       return { status: reply?.status === 'locked' ? 'locked' : 'unavailable' };
     }
+    case 'request_access': {
+      const wait = Number.isInteger(args.wait_seconds) ? Math.min(Math.max(args.wait_seconds, 0), 120) : DEFAULT_WAIT_SECONDS;
+      const request =
+        args.request_id !== undefined
+          ? { op: 'request_access', request_id: args.request_id, wait_seconds: args.wait_seconds }
+          : { op: 'request_access', entries: args.entries, minutes: args.minutes, reason: args.reason, wait_seconds: args.wait_seconds };
+      const reply = await askBroker(request, Math.max(timeoutMs, wait * 1000 + 15000));
+      if (!reply || !ACCESS_STATUSES.includes(reply.status)) return { status: 'unavailable' };
+      const result = { status: reply.status };
+      if (typeof reply.request_id === 'string') result.request_id = reply.request_id;
+      for (const key of ['entries', 'unknown_entries']) {
+        if (Array.isArray(reply[key])) result[key] = reply[key].filter((name) => typeof name === 'string');
+      }
+      if (Number.isInteger(reply.minutes)) result.minutes = reply.minutes;
+      for (const key of ['expires_in', 'remaining']) {
+        if (Number.isFinite(reply[key])) result[key] = reply[key];
+      }
+      return result;
+    }
     default:
       return null;
   }
 }
 
-const OK_STATUSES = new Set(['ok', 'success', 'unlocked', 'locked']);
+const OK_STATUSES = new Set(['ok', 'success', 'unlocked', 'locked', 'approved', 'pending']);
 
 function send(message) {
   process.stdout.write(JSON.stringify(message) + '\n');
@@ -223,7 +290,7 @@ async function handle(message) {
           serverInfo: SERVER_INFO,
           instructions:
             'Finksafe hält Zugänge (Webseiten-Logins, API-Tokens) für dich. Erst list_entries, dann request oder check_login mit dem Eintrag. ' +
-            'Bei locked: unlock (falls ein Agentenschlüssel konfiguriert ist) oder den Menschen bitten, in der Finksafe-App freizugeben.',
+            'Bei locked: unlock (falls ein Agentenschlüssel konfiguriert ist) oder request_access (der Mensch gibt per Face ID oder Touch ID frei).',
         },
       });
       return;

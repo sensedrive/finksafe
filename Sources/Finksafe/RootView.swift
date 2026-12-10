@@ -6,6 +6,7 @@ enum SidebarItem: Hashable {
     case grants
     case agentKeys
     case auditLog
+    case remote
 }
 
 enum EditorRequest: Identifiable {
@@ -39,7 +40,12 @@ struct RootView: View {
                                                 max: isAuditLog ? 1400 : 420)
         } detail: {
             detail
-                .safeAreaInset(edge: .top) { VaultBanner() }
+                .safeAreaInset(edge: .top) {
+                    VStack(spacing: 0) {
+                        VaultBanner()
+                        PendingRequestBanner()
+                    }
+                }
         }
         .sheet(item: $editor) { request in
             EntryEditorView(request: request) { savedID in
@@ -89,6 +95,8 @@ struct RootView: View {
             AgentKeyListView().navigationTitle("Agentenschlüssel")
         case .auditLog:
             AuditLogView(feed: auditFeed).navigationTitle("Protokoll")
+        case .remote:
+            RemoteCredentialListView().navigationTitle("Fernfreigabe")
         }
     }
 
@@ -114,6 +122,8 @@ struct RootView: View {
                 ContentUnavailableView("Kein Protokolleintrag ausgewählt", systemImage: "list.bullet.rectangle",
                                        description: Text("Wähle links eine Zeile, um alle Angaben zu sehen."))
             }
+        case .remote:
+            RemoteSetupView()
         }
     }
 
@@ -175,6 +185,9 @@ struct SidebarView: View {
                 Label("Freigaben", systemImage: "lock.open").tag(SidebarItem.grants)
                 Label("Agentenschlüssel", systemImage: "key.horizontal").tag(SidebarItem.agentKeys)
                 Label("Protokoll", systemImage: "list.bullet.rectangle").tag(SidebarItem.auditLog)
+                Label("Fernfreigabe", systemImage: "iphone.radiowaves.left.and.right")
+                    .badge(model.status.pendingRequests.count)
+                    .tag(SidebarItem.remote)
             }
         }
         .listStyle(.sidebar)

@@ -9,6 +9,10 @@ struct VaultStatus {
     var lastActivity: LastActivity?
     /// False when the broker cannot read the vault keychain item (e.g. after a re-signed build).
     var vaultReadable = true
+    /// Fernfreigabe settings; nil = not configured.
+    var remote: RemoteStatus?
+    /// Open `request_access` requests, oldest first.
+    var pendingRequests: [PendingRequest] = []
 
     static let empty = VaultStatus()
 
@@ -21,6 +25,8 @@ struct VaultStatus {
         agentKeys = (reply["agent_keys"] as? [[String: Any]] ?? []).compactMap(AgentKey.init)
         lastActivity = (reply["last_activity"] as? [String: Any]).flatMap(LastActivity.init)
         vaultReadable = reply["vault"] as? String != "unreadable"
+        remote = (reply["remote"] as? [String: Any]).flatMap(RemoteStatus.init)
+        pendingRequests = (reply["pending_requests"] as? [[String: Any]] ?? []).compactMap(PendingRequest.init)
     }
 
     private init() {}
@@ -189,6 +195,79 @@ struct LastActivity: Hashable {
     }
 }
 
+struct RemoteCredential: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let created: Date?
+
+    init?(_ dict: [String: Any]) {
+        guard let id = dict["id"] as? String else { return nil }
+        self.id = id
+        name = dict["name"] as? String ?? "Passkey"
+        created = (dict["created"] as? String).flatMap(parseDate)
+    }
+}
+
+/// `remote` object of the status. The ntfy token itself never leaves the broker.
+struct RemoteStatus: Hashable {
+    let host: String
+    let port: Int
+    let origin: String
+    let ntfyServer: String
+    let ntfyTopic: String
+    let ntfyTokenSet: Bool
+    let approvalPort: Int
+    let credentials: [RemoteCredential]
+
+    init?(_ dict: [String: Any]) {
+        guard let host = dict["host"] as? String else { return nil }
+        self.host = host
+        port = intValue(dict["port"]) ?? 443
+        origin = dict["origin"] as? String ?? "https://\(host)"
+        ntfyServer = dict["ntfy_server"] as? String ?? ""
+        ntfyTopic = dict["ntfy_topic"] as? String ?? ""
+        ntfyTokenSet = dict["ntfy_token_set"] as? Bool ?? false
+        approvalPort = intValue(dict["approval_port"]) ?? 47124
+        credentials = (dict["credentials"] as? [[String: Any]] ?? []).compactMap(RemoteCredential.init)
+    }
+
+    /// Address to subscribe to in the ntfy app.
+    var subscribeURL: String {
+        (ntfyServer.hasSuffix("/") ? String(ntfyServer.dropLast()) : ntfyServer) + "/" + ntfyTopic
+    }
+}
+
+struct PendingRequest: Identifiable, Hashable {
+    let id: String
+    let agentName: String
+    let agentVerified: Bool
+    let entries: [String]
+    let entryNames: [String]
+    let minutes: Int
+    let reason: String
+    let expiresIn: Int
+
+    init?(_ dict: [String: Any]) {
+        guard let id = dict["id"] as? String else { return nil }
+        self.id = id
+        let agent = dict["agent"] as? [String: Any] ?? [:]
+        let name = (agent["name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        agentName = name ?? (agent["client"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Ein Agent"
+        agentVerified = agent["verified"] as? Bool ?? false
+        entries = dict["entries"] as? [String] ?? []
+        entryNames = dict["entry_names"] as? [String] ?? entries
+        minutes = intValue(dict["minutes"]) ?? 60
+        reason = dict["reason"] as? String ?? ""
+        expiresIn = intValue(dict["expires_in"]) ?? 0
+    }
+}
+
+/// JSON numbers arrive as NSNumber; `as? Int` fails for non-integral doubles.
+func intValue(_ any: Any?) -> Int? {
+    guard let number = any as? NSNumber else { return nil }
+    return Int(number.doubleValue.rounded())
+}
+
 private func parseDate(_ string: String) -> Date? {
     let formatter = ISO8601DateFormatter()
     if let date = formatter.date(from: string) { return date }
@@ -216,6 +295,14 @@ func brokerMessage(_ code: String) -> String {
     case "invalid_totp": return "2FA-Schlüssel ungültig – erwartet wird eine otpauth://-Adresse oder Base32."
     case "keychain_failed": return "Zugriff auf den Schlüsselbund fehlgeschlagen."
     case "unknown_entry": return "Eintrag nicht gefunden."
+    case "invalid_name": return "Name ungültig."
+    case "invalid_host": return "Tailscale-Adresse ungültig – erwartet wird ein Name wie „mac.tailnet.ts.net“."
+    case "invalid_port": return "Port ungültig – erlaubt sind 1 bis 65535."
+    case "invalid_ntfy_server": return "ntfy-Server ungültig – erwartet wird eine https://-Adresse."
+    case "invalid_ntfy_topic": return "ntfy-Thema ungültig – 8 bis 64 Zeichen aus Buchstaben, Ziffern, „-“ und „_“."
+    case "not_pending": return "Die Anfrage ist nicht mehr offen – schon entschieden oder abgelaufen."
+    case "push_failed": return "Testnachricht fehlgeschlagen."
+    case "unknown_credential": return "Passkey nicht gefunden."
     case "invalid_duration": return "Ungültige Dauer der Freigabe."
     case "no_registration_flow": return "Dieses Plugin kann keine Passkeys registrieren."
     case "login_failed": return "Anmeldung bei der Seite fehlgeschlagen."

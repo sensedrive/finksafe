@@ -1,0 +1,322 @@
+// Fernfreigabe: agents ask for entries (request_access), the user approves with a passkey on the approval page
+// (served by ApprovalServer, reached through `tailscale serve`) or with Touch ID in the app.
+import FinksafeCore
+import Foundation
+
+let desk = ApprovalDesk(clock: SystemContinuousClock())
+let pushTransport = HardenedHTTP(timeout: 10)
+
+enum Approver {
+    case passkey(String)   // credential name
+    case page              // denial on the approval page (saying no needs no passkey)
+    case app
+
+    var actor: JSON {
+        switch self {
+        case .passkey(let name): .object(["kind": .string("app"), "name": .string("Fernfreigabe (Passkey „\(name)“)")])
+        case .page: .object(["kind": .string("app"), "name": .string("Fernfreigabe (Seite)")])
+        case .app: appActor
+        }
+    }
+
+    var grantSource: String {
+        switch self {
+        case .passkey(let name): "Fernfreigabe (Passkey „\(name)“)"
+        case .page: "Fernfreigabe"
+        case .app: "Touch ID (Anfrage)"
+        }
+    }
+}
+
+func entryNames(_ ids: [String]) -> [String] {
+    let entries = vault.snapshot().entries
+    return ids.map { id in entries.first { $0.id == id }?.name ?? id }
+}
+
+func minutes(_ request: ApprovalDesk.Request) -> Int { Int((request.seconds / 60).rounded()) }
+
+func agentName(_ request: ApprovalDesk.Request) -> String { request.agent["name"]?.text ?? "Agent" }
+
+func requestSummary(_ request: ApprovalDesk.Request) -> String {
+    "\(entryNames(request.entries).joined(separator: ", ")) · \(minutes(request)) min"
+}
+
+// MARK: request channel
+
+func accessReply(_ request: ApprovalDesk.Request) -> JSON {
+    var object: [String: JSON] = [
+        "status": .string(request.state.rawValue), "request_id": .string(request.id),
+        "entries": .array(entryNames(request.entries).map { .string($0) }), "minutes": .number(Double(minutes(request))),
+    ]
+    if request.state == .pending {
+        object["expires_in"] = .number(max(0, (request.expiresAt - SystemContinuousClock().now()).rounded(.up)))
+    }
+    return .object(object)
+}
+
+func requestAccess(_ request: JSON, actor: JSON, record: (VaultEntry?, String?, String) -> Void) async -> JSON {
+    let wait: Double = if case .number(let value)? = request["wait_seconds"], value.isFinite { min(max(value, 0), 120) } else { 60 }
+
+    if case .string(let id)? = request["request_id"] {
+        guard desk.request(id) != nil, await desk.wait(id, timeout: wait) != nil, let current = desk.request(id) else {
+            record(nil, "unbekannte Anfrage", "invalid_request")
+            return statusReply("invalid_request")
+        }
+        return accessReply(current)
+    }
+
+    let data = vault.snapshot()
+    guard let settings = data.remote, !settings.credentials.isEmpty else {
+        record(nil, nil, "not_configured")
+        return statusReply("not_configured")
+    }
+    guard case .array(let items)? = request["entries"], (1...20).contains(items.count) else {
+        record(nil, "keine Einträge", "invalid_request")
+        return statusReply("invalid_request")
+    }
+    var ids: [String] = []
+    var unknown: [JSON] = []
+    for item in items {
+        if case .string(let reference) = item, let entry = data.entry(reference) {
+            if !ids.contains(entry.id) { ids.append(entry.id) }
+        } else {
+            unknown.append(.string(String(item.text.prefix(80))))
+        }
+    }
+    guard unknown.isEmpty else {
+        record(nil, "unbekannte Einträge", "invalid_request")
+        return .object(["status": .string("invalid_request"), "unknown_entries": .array(unknown)])
+    }
+    let minutes: Double = if case .number(let value)? = request["minutes"], value.isFinite { value.rounded() } else { 60 }
+    guard (1...60).contains(minutes) else {
+        record(nil, "ungültige Dauer", "invalid_request")
+        return statusReply("invalid_request")
+    }
+    let reason: String = if case .string(let text)? = request["reason"] { text } else { "" }
+    let names = entryNames(ids)
+    let detail = "\(names.joined(separator: ", ")) · \(Int(minutes)) min"
+
+    // Nothing to ask if everything is open already.
+    let remaining = ids.map { id -> Double? in if case .granted(let seconds) = grants.access(id) { seconds } else { nil } }
+    if remaining.allSatisfy({ $0 != nil }) {
+        record(nil, detail, "approved")
+        return .object([
+            "status": .string("approved"), "entries": .array(names.map { .string($0) }),
+            "remaining": .number((remaining.compactMap { $0 }.min() ?? 0).rounded(.up)),
+        ])
+    }
+
+    guard let opened = desk.open(entries: ids, seconds: minutes * 60, reason: reason, agent: actor) else {
+        record(nil, detail, "too_many_requests")
+        return statusReply("too_many_requests")
+    }
+    record(nil, detail, "pending")
+    lastActivity.record("Freigabe angefragt von \(agentName(opened)) (\(ids.count) Einträge)")
+    logLine("finksafe-broker", "access request \(opened.id.prefix(6))… for \(ids.count) entries")
+    Task { await pushRequest(opened, settings: settings) }
+
+    _ = await desk.wait(opened.id, timeout: wait)
+    return accessReply(desk.request(opened.id) ?? opened)
+}
+
+// MARK: approval (shared by the approval page and the app)
+
+struct ApprovalError: Error {
+    let code: String
+}
+
+func approveRequest(_ id: String, by approver: Approver, started: Date = Date()) -> Result<ApprovalDesk.Request, ApprovalError> {
+    guard let pending = desk.request(id), pending.state == .pending else { return .failure(ApprovalError(code: "not_pending")) }
+    let known = Set(vault.snapshot().entries.map(\.id))
+    let scope = Set(pending.entries).intersection(known)
+    guard !scope.isEmpty else {
+        _ = desk.resolve(id, as: .denied)
+        audit.append(actor: approver.actor, action: "approve_request", entry: nil, detail: "\(agentName(pending)): Einträge gelöscht",
+                     result: "unknown_entry", durationMs: milliseconds(since: started))
+        return .failure(ApprovalError(code: "unknown_entry"))
+    }
+    guard let resolved = desk.resolve(id, as: .approved) else { return .failure(ApprovalError(code: "not_pending")) }
+    grants.grant(entries: scope, duration: resolved.seconds, source: approver.grantSource)
+    lastActivity.record("Freigegeben: \(agentName(resolved)) (\(scope.count) Einträge)")
+    logLine("finksafe-broker", "access request \(id.prefix(6))… approved (\(approver.grantSource))")
+    audit.append(actor: approver.actor, action: "approve_request", entry: nil, detail: "\(agentName(resolved)): \(requestSummary(resolved))",
+                 result: "approved", durationMs: milliseconds(since: started))
+    return .success(resolved)
+}
+
+func denyRequest(_ id: String, by approver: Approver, started: Date = Date()) -> Result<ApprovalDesk.Request, ApprovalError> {
+    guard let resolved = desk.resolve(id, as: .denied) else { return .failure(ApprovalError(code: "not_pending")) }
+    lastActivity.record("Abgelehnt: \(agentName(resolved))")
+    logLine("finksafe-broker", "access request \(id.prefix(6))… denied")
+    audit.append(actor: approver.actor, action: "deny_request", entry: nil, detail: "\(agentName(resolved)): \(requestSummary(resolved))",
+                 result: "denied", durationMs: milliseconds(since: started))
+    return .success(resolved)
+}
+
+func expireRequests() {
+    for request in desk.tick() {
+        audit.append(actor: appActor, action: "request_expired", entry: nil, detail: "\(agentName(request)): \(requestSummary(request))",
+                     result: "expired", durationMs: nil)
+    }
+}
+
+// MARK: ntfy
+
+/// Sends a push; nil on success, else a short reason. No entry names or agent reasons leave the Mac.
+func sendPush(_ settings: RemoteSettings, title: String, message: String, link: String?) async -> String? {
+    guard let url = URL(string: settings.ntfyServer) else { return "invalid server" }
+    var body: [String: JSON] = [
+        "topic": .string(settings.ntfyTopic), "title": .string(title), "message": .string(message),
+        "tags": .array([.string("key")]), "priority": .number(4),
+    ]
+    if let link {
+        body["click"] = .string(link)
+        body["actions"] = .array([.object(["action": .string("view"), "label": .string("Prüfen"), "url": .string(link)])])
+    }
+    var request = URLRequest(url: url)
+    request.httpMethod = "POST"
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    if let token = settings.ntfyToken, !token.isEmpty { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+    request.httpBody = JSON.object(body).data()
+    do {
+        let response = try await pushTransport.send(request)
+        return (200..<300).contains(response.status) ? nil : "HTTP \(response.status)"
+    } catch {
+        return "nicht erreichbar"
+    }
+}
+
+func pushRequest(_ request: ApprovalDesk.Request, settings: RemoteSettings) async {
+    let count = request.entries.count
+    let message = "\(agentName(request)) möchte \(count == 1 ? "1 Eintrag" : "\(count) Einträge") für \(minutes(request)) Minuten."
+    if let problem = await sendPush(settings, title: "Finksafe: Freigabe angefragt", message: message, link: "\(settings.origin)/r/\(request.id)") {
+        logLine("finksafe-broker", "push failed: \(problem)")
+    }
+}
+
+// MARK: control channel
+
+func remoteStatus() -> [String: JSON] {
+    let data = vault.snapshot()
+    let remote: JSON = data.remote.map { settings in
+        .object([
+            "host": .string(settings.host), "port": .number(Double(settings.port)), "origin": .string(settings.origin),
+            "ntfy_server": .string(settings.ntfyServer), "ntfy_topic": .string(settings.ntfyTopic),
+            "ntfy_token_set": .bool(!(settings.ntfyToken ?? "").isEmpty),
+            "approval_port": .number(Double(profile.approvalPort)),
+            "credentials": .array(settings.credentials.map {
+                .object(["id": .string($0.id), "name": .string($0.name), "created": .string(iso.string(from: $0.created))])
+            }),
+        ])
+    } ?? .null
+    let now = SystemContinuousClock().now()
+    let pending = desk.pending().map { request -> JSON in
+        .object([
+            "id": .string(request.id),
+            "agent": .object([
+                "name": .string(agentName(request)), "verified": request.agent["verified"] ?? .bool(false),
+                "client": request.agent["client"] ?? .null,
+            ]),
+            "entries": .array(request.entries.map { .string($0) }),
+            "entry_names": .array(entryNames(request.entries).map { .string($0) }),
+            "minutes": .number(Double(minutes(request))), "reason": .string(request.reason),
+            "expires_in": .number(max(0, (request.expiresAt - now).rounded(.up))),
+        ])
+    }
+    return ["remote": remote, "pending_requests": .array(pending)]
+}
+
+/// Control ops of the remote approval; nil = not a remote op.
+func handleRemote(_ op: String, _ request: JSON) -> JSON? {
+    func text(_ key: String) -> String? { if case .string(let value)? = request[key] { value } else { nil } }
+    switch op {
+    case "remote_save":
+        let current = vault.snapshot().remote
+        var host = (text("host") ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+        if host.hasSuffix(".") { host.removeLast() }
+        let port: Int = if case .number(let value)? = request["port"], value.isFinite, value == value.rounded() { Int(value) } else { -1 }
+        var server = (text("ntfy_server") ?? RemoteSettings.defaultNtfyServer).trimmingCharacters(in: .whitespaces)
+        while server.hasSuffix("/") { server.removeLast() }
+        let token: String? = switch request["ntfy_token"] {
+        case .string(let value)?: value.isEmpty ? nil : value
+        case .null?: nil
+        default: current?.ntfyToken
+        }
+        let settings = RemoteSettings(
+            host: host, port: port, ntfyServer: server, ntfyTopic: (text("ntfy_topic") ?? "").trimmingCharacters(in: .whitespaces),
+            ntfyToken: token, credentials: current?.host == host ? current?.credentials ?? [] : []
+        )
+        if let problem = settings.validationError() { return failure(problem) }
+        do {
+            try vault.mutate { $0.remote = settings }
+            return status()
+        } catch let problem as VaultFailure {
+            return failure(problem.code)
+        } catch {
+            return failure("keychain_failed")
+        }
+
+    case "remote_disable":
+        do {
+            try vault.mutate { $0.remote = nil }
+            return status()
+        } catch {
+            return failure("keychain_failed")
+        }
+
+    case "remote_enroll":
+        guard let settings = vault.snapshot().remote else { return failure("not_configured") }
+        let enrollment = desk.openEnrollment()
+        return status(adding: [
+            "enroll_url": .string("\(settings.origin)/enroll/\(enrollment.token)"), "expires_in": .number(enrollment.expiresIn),
+        ])
+
+    case "remote_credential_delete", "remote_credential_rename":
+        guard let id = text("id") else { return failure("bad_request") }
+        var name: String?
+        if op == "remote_credential_rename" {
+            name = text("name").map(cleanLabel)
+            guard let name, !name.isEmpty else { return failure("invalid_name") }
+        }
+        do {
+            try vault.mutate { data in
+                guard var settings = data.remote else { throw VaultFailure("not_configured") }
+                if let name {
+                    guard let index = settings.credentials.firstIndex(where: { $0.id == id }) else { throw VaultFailure("unknown_credential") }
+                    settings.credentials[index].name = name
+                } else {
+                    settings.credentials.removeAll { $0.id == id }
+                }
+                data.remote = settings
+            }
+            return status()
+        } catch let problem as VaultFailure {
+            return failure(problem.code)
+        } catch {
+            return failure("keychain_failed")
+        }
+
+    case "remote_test_push":
+        guard let settings = vault.snapshot().remote else { return failure("not_configured") }
+        let problem = blocking { await sendPush(settings, title: "Finksafe: Testnachricht", message: "Push-Nachrichten kommen an.", link: nil) }
+        if let problem { return .object(["ok": .bool(false), "error": .string("push_failed"), "detail": .string(problem)]) }
+        return status(adding: ["push": .string("sent")])
+
+    case "approve_request", "deny_request":
+        guard let id = text("id") else { return failure("bad_request") }
+        let result = op == "approve_request" ? approveRequest(id, by: .app) : denyRequest(id, by: .app)
+        switch result {
+        case .success: return status()
+        case .failure(let problem): return failure(problem.code)
+        }
+
+    default:
+        return nil
+    }
+}
+
+/// Labels for passkeys: printable, trimmed, at most 40 characters.
+func cleanLabel(_ text: String) -> String {
+    String(text.unicodeScalars.filter { $0.value >= 0x20 && $0.value != 0x7f }.map(Character.init))
+        .trimmingCharacters(in: .whitespaces).prefix(40).description
+}

@@ -110,6 +110,8 @@ Beliebig viele Einträge pro Plugin, z. B. „Hetzner Prod“, „Hetzner Test�
 
 - **Touch ID:** in der App einen Eintrag oder eine Auswahl (oder alle) für 60 Minuten freigeben. Mehrere Freigaben
   können gleichzeitig laufen; ein Eintrag ist nutzbar, solange eine ihn abdeckt.
+- **Fernfreigabe (Passkey):** Der Agent bittet mit `request_access` um bestimmte Einträge; du bekommst eine
+  ntfy-Push-Nachricht und gibst auf dem iPhone mit Face ID frei – oder am Mac in der App mit Touch ID. Siehe unten.
 - **Agentenschlüssel:** unter „Agentenschlüssel“ → „Neuer Schlüssel“: Name (z. B. „Buzz“), gültig für ausgewählte
   oder alle Einträge, Touch ID. Der Schlüssel (`fsk_…`) wird **einmal** angezeigt; im Tresor liegt nur sein SHA-256-Hash.
   Beim Agenten als `FINKSAFE_AGENT_KEY` in die MCP-Konfiguration eintragen. Das MCP-Tool `unlock` gibt dann die
@@ -121,6 +123,42 @@ Beliebig viele Einträge pro Plugin, z. B. „Hetzner Prod“, „Hetzner Test�
 
 Ein Agentenschlüssel heißt: Der Agent kann sich ohne dich freigeben. Gib ihn nur für die Einträge aus, die dieser
 Agent wirklich braucht.
+
+### Fernfreigabe per Passkey
+
+Für unterwegs, wenn ein Agent auf dem Mac läuft (z. B. Claude Code in einer Fernsitzung):
+
+```mermaid
+sequenceDiagram
+  participant A as Agent (MCP)
+  participant B as Broker
+  participant N as ntfy
+  participant P as iPhone
+  A->>B: request_access(Einträge, Minuten, Grund)
+  B->>N: Push „Freigabe angefragt“ + Link
+  N->>P: Nachricht
+  P->>B: Freigabeseite im Tailnet (tailscale serve)
+  P->>B: Face ID → Passkey-Signatur über genau diese Anfrage
+  B->>A: approved (Freigabe für genau diese Einträge und Minuten)
+```
+
+Einrichten in der App unter „Fernfreigabe“:
+1. **Adresse:** „Von Tailscale übernehmen“ (MagicDNS-Name des Macs, HTTPS im Tailnet muss aktiv sein), dann
+   „Tailscale-Weiterleitung einrichten“ – das führt `tailscale serve --bg --https=47124 http://127.0.0.1:47124` aus.
+   Die Freigabeseite ist damit nur im eigenen Tailnet erreichbar.
+2. **ntfy:** Server (Standard `https://ntfy.sh`), zufälliges Thema, optional Zugangstoken; in der ntfy-App auf dem
+   iPhone das Thema abonnieren, „Testnachricht senden“.
+3. **Passkey:** „iPhone hinzufügen …“ (Touch ID) zeigt einen QR-Code; auf dem iPhone öffnen und mit Face ID einen
+   Passkey anlegen. Der Link gilt 10 Minuten und einmal.
+
+Regeln: Eine Anfrage nennt Einträge (1–20) und Minuten (≤ 60) und gilt 5 Minuten; höchstens 3 offene Anfragen. Die
+Freigabe gilt genau für diese Einträge und Minuten. Die Push-Nachricht enthält nur Agent, Anzahl und Dauer – keine
+Eintragsnamen, keinen Grund (ntfy ist ein fremder Dienst); die Details zeigt erst die Seite im Tailnet. Der Broker
+prüft Herkunft (`https://<mac>.ts.net:47124`), RP-ID, Nutzerverifikation (Face ID) und die Signatur über eine
+einmalige Challenge dieser Anfrage. Ablehnen geht ohne Passkey. Alles landet im Audit-Log.
+
+Grenzen: Der Mac muss wach sein und Finksafe laufen. Wer den Link hat, sieht Agent und Eintragsnamen, kann aber ohne
+Passkey nichts freigeben.
 
 ## Audit-Log
 
@@ -196,6 +234,7 @@ Andere Agenten (z. B. Buzz) – stdio-Eintrag:
 | `check_login` | `entry` | `success` · `invalid_credentials` · `locked` · `expired` · `unavailable` · `invalid_request` |
 | `request` | `entry`, `method` (GET/POST/PUT/PATCH/DELETE), `path`, optional `query`, `body` oder `raw` (`content_type` + `base64`, z. B. Uploads) | `status: ok` + `http_status`, `content_type`, `body` (oder `body_base64`); sonst `locked` · `expired` · `not_configured` · `invalid_request` · `login_failed` · `unavailable` |
 | `unlock` | – (Schlüssel aus env) | `unlocked` + Einträge · `denied` · `not_configured` |
+| `request_access` | `entries` (Namen/ids), `minutes` (1–60), `reason`, `wait_seconds` (0–120); oder `request_id` zum Weiterwarten | `approved` · `pending` (+ `request_id`, erneut aufrufen) · `denied` · `expired` · `not_configured` · `too_many_requests` · `invalid_request` |
 | `lock` | – | `locked` |
 
 Beispiel (MCP Inspector):
@@ -292,7 +331,8 @@ sh /opt/finksafe/register-claude.sh` ausführen.
 |---|---|---|
 | Geheimnisse nur im Broker | Ein Schlüsselbund-Eintrag (Tresor), lesbar nur für die signierte Broker-Binary; App bekommt nie Werte zurück | Fremdes Programm liest still → abgelehnt; Status zeigt Geheimnisse nur als „gesetzt“ |
 | Steuerung nur aus der App | Private stdin/stdout-Pipe; Produktiv-Broker startet nur unter der signierten App und nur mit intaktem Bundle (Plugins) | Fremder Start → Exit 78 |
-| Freigabe | Touch ID (Auswahl) oder Agentenschlüssel; ≤ 60 min, kein Verlängern, Neustart sperrt; Sperre bricht ab | Unit-Tests mit kontrollierbarer Uhr; E2E: 3-s-Frist, Sperre/Ablauf während langsamer Anfrage, Neustart, Teilmengen |
+| Freigabe | Touch ID (Auswahl), Passkey-Fernfreigabe oder Agentenschlüssel; ≤ 60 min, kein Verlängern, Neustart sperrt; Sperre bricht ab | Unit-Tests mit kontrollierbarer Uhr; E2E: 3-s-Frist, Sperre/Ablauf während langsamer Anfrage, Neustart, Teilmengen |
+| Fernfreigabe | Passkey (ES256, Nutzerverifikation) über eine einmalige Challenge je Anfrage, Herkunft und RP-ID fest; Seite nur im Tailnet; POST nur als JSON | Unit-Tests: falsche Challenge/Herkunft/RP-ID/Typ, ohne UV, manipulierte Signatur, fremder Passkey, Zähler-Replay; E2E mit Software-Authenticator |
 | Feste Ziele | Basis-URL je Eintrag, `allow`-Muster, keine Redirects/Proxies, Login-Schritte nur zur selben Seite | Pfade außerhalb/`//`/`..`/`?`/`#`/`%2e` → `invalid_request` ohne Anfrage; Redirect nie verfolgt; Login-Schritt zu fremdem Host → abgewiesen |
 | Kein Leck | Schwärzung aller Geheimnisse und Session-Werte | Leak-Scan über MCP-Antworten, MCP-stderr, Broker-Log, Steuerantworten, Audit-Log, Mock-Logs, `ps -E`, Zwischenablage, Unified Log |
 | Audit-Log | Jede Agenten- und App-Aktion, HMAC-verkettet, Schlüssel im Tresor | Einträge mit Agent, Aktion, Ergebnis; verifizierter Name nur mit Schlüssel; geänderte Zeile → `broken` |
@@ -306,14 +346,14 @@ Session-Tokens und Passwörter liegen während einer Anfrage im Speicher des Bro
 ## Tests
 
 ```sh
-make test          # 26 Unit-Tests: Freigaben, Abbruch, TOTP (RFC-6238-Vektoren), Passkey-Signatur, Templates, Routing, Tresor, Engine, Audit-Log
+make test          # 44 Unit-Tests: Freigaben, Abbruch, TOTP (RFC-6238-Vektoren), Passkey-Signatur, WebAuthn-Prüfung, Fernfreigabe, Templates, Routing, Tresor, Engine, Audit-Log, Updater
 make test-plugins  # 11 Plugin-Szenarien (payload, directus, hetzner-cloud, hetzner-api, digitalocean, bearer-api)
-make e2e           # 116 Prüfungen mit echten Binaries, MCP-SDK-Client, Mock-Seiten, echter WebAuthn-RP, Audit-Log, Docker-Grenze
+make e2e           # 169 Prüfungen mit echten Binaries, MCP-SDK-Client, Mock-Seiten, echter WebAuthn-RP, Fernfreigabe mit Software-Passkey, Audit-Log, Docker-Grenze
 make e2e-local     # ohne Docker
 npm run e2e:mocks  # nur die Mock-Seiten
 ```
 
-Die E2E-Prüfung nutzt eigene Ports (Broker 47133, Mocks 47140–47144), einen eigenen Tresor pro Lauf
+Die E2E-Prüfung nutzt eigene Ports (Broker 47133, Freigabeseite 47134, Mocks 47140–47145), einen eigenen Tresor pro Lauf
 (`de.finksmart.finksafe.e2e.vault`) und Test-Plugins aus `Tests/e2e/plugins`; am Ende löscht sie ihren Tresor.
 Liegt `.env.agent` vor, lässt sie zusätzlich Claude Code im Container `list_entries` aufrufen.
 
@@ -333,11 +373,16 @@ Liegt `.env.agent` vor, lässt sie zusätzlich Claude Code im Container `list_en
 
 **Anfragekanal** (MCP-Server → Broker, TCP 127.0.0.1:47123, eine JSON-Zeile hin, eine zurück):
 `{"op":"list_entries"}`, `{"op":"check_login","entry"}`, `{"op":"request","entry","method","path","query","body"|"raw"}`,
-`{"op":"unlock","agent_key"}`, `{"op":"lock"}`.
+`{"op":"unlock","agent_key"}`, `{"op":"request_access","entries","minutes","reason","wait_seconds"|"request_id"}`, `{"op":"lock"}`.
+
+**Freigabeseite** (HTTP 127.0.0.1:47124, im Tailnet per `tailscale serve`): `GET /r/<id>`, `POST /r/<id>/options|approve|deny`,
+`GET /enroll/<token>`, `POST /enroll/<token>/options|finish`.
 
 **Steuerkanal** (App ↔ Broker, stdin/stdout, JSON-Zeilen, Antworten in Reihenfolge): `status`, `save_entry`,
 `delete_entry`, `check_entry`, `totp_code`, `passkey_create`, `passkey_delete`, `grant`, `lock`, `create_agent_key`,
-`revoke_agent_key`, `reload_vault`, `audit_log`, `delete_vault` (nur Testprofil). Jede Anfrage des MCP-Servers trägt
+`revoke_agent_key`, `reload_vault`, `audit_log`, `remote_save`, `remote_disable`, `remote_enroll`,
+`remote_credential_delete`, `remote_credential_rename`, `remote_test_push`, `approve_request`, `deny_request`,
+`delete_vault` (nur Testprofil). Jede Anfrage des MCP-Servers trägt
 `agent` (`client`, `name`, `pid`, `key`) für das Audit-Log.
 
 ## Lizenz
