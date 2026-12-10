@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# Publishes a release: sets the version, builds and signs the app, runs the checks, zips it with a
-# SHA-256 file, tags, pushes and creates the GitHub release that running apps offer as update.
+# Publishes a release: sets the version, builds and signs the app with Developer ID, runs the checks,
+# notarizes and staples it, zips it with a SHA-256 file, tags, pushes and creates the GitHub release that
+# running apps offer as update.
 #
 #   scripts/release.sh 0.3.0 "Kurze Beschreibung"      (notes: optional, default from git log)
 #
-# The app must be signed with the same identity as before (make build picks the first
-# "Apple Development" identity, FINKSAFE_SIGN_IDENTITY overrides). Installed apps only accept
-# updates from the same team, so the vault stays readable after updating.
+# One-time setup: scripts/setup-notarization.sh (Developer ID certificate + notarytool keychain profile).
+# FINKSAFE_SIGN_IDENTITY overrides the Developer ID identity, FINKSAFE_NOTARY_PROFILE the keychain profile
+# (default finksafe-notary). Installed apps only accept updates from the same team, so the vault stays
+# readable after updating.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -17,14 +19,44 @@ git diff --quiet && git diff --cached --quiet || { echo "working tree not clean"
 git rev-parse "$TAG" >/dev/null 2>&1 && { echo "$TAG exists" >&2; exit 1; }
 REPOSITORY=$(/usr/libexec/PlistBuddy -c "Print :FinksafeUpdateRepository" Resources/Info.plist)
 
+# Preflight before anything changes: signing identity and notary credentials.
+NOTARY_PROFILE="${FINKSAFE_NOTARY_PROFILE:-finksafe-notary}"
+if [ -z "${FINKSAFE_SIGN_IDENTITY:-}" ]; then
+  LINE=$(security find-identity -v -p codesigning | grep -m1 '"Developer ID Application: ') \
+    || { echo "no Developer ID Application identity – run scripts/setup-notarization.sh" >&2; exit 1; }
+  FINKSAFE_SIGN_IDENTITY=$(awk '{print $2}' <<<"$LINE")
+  export FINKSAFE_SIGN_IDENTITY
+fi
+xcrun notarytool history --keychain-profile "$NOTARY_PROFILE" >/dev/null \
+  || { echo "notary profile $NOTARY_PROFILE missing or invalid – run scripts/setup-notarization.sh" >&2; exit 1; }
+
 BUILD_NUMBER=$(( $(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" Resources/Info.plist) + 1 ))
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" -c "Set :CFBundleVersion $BUILD_NUMBER" Resources/Info.plist
+# A failed release leaves the version untouched.
+COMMITTED=0
+trap '[ "$COMMITTED" = 1 ] || git checkout -q -- Resources/Info.plist' EXIT
 
-scripts/build-app.sh
+FINKSAFE_TIMESTAMP=1 scripts/build-app.sh
 swift test
 build/bin/finksafe-plugin-test plugins
-[ -n "$(codesign -dv build/Finksafe.app 2>&1 | sed -n 's/^TeamIdentifier=\(.*\)/\1/p' | grep -v 'not set')" ] \
-  || { echo "release must be signed with a developer certificate (not ad-hoc)" >&2; exit 1; }
+codesign -dv --verbose=2 build/Finksafe.app 2>&1 | grep -q '^Authority=Developer ID Application: ' \
+  || { echo "release must be signed with a Developer ID Application certificate" >&2; exit 1; }
+
+NOTARY_ARCHIVE="build/Finksafe-$VERSION-notary.zip"
+ditto -c -k --keepParent build/Finksafe.app "$NOTARY_ARCHIVE"
+echo "notarizing (usually a few minutes) …"
+RESULT=$(xcrun notarytool submit "$NOTARY_ARCHIVE" --keychain-profile "$NOTARY_PROFILE" --wait --output-format json) || true
+rm -f "$NOTARY_ARCHIVE"
+STATUS=$(plutil -extract status raw -o - - <<<"$RESULT" 2>/dev/null || echo "failed")
+if [ "$STATUS" != "Accepted" ]; then
+  echo "notarization: $STATUS" >&2
+  SUBMISSION=$(plutil -extract id raw -o - - <<<"$RESULT" 2>/dev/null || true)
+  [ -n "$SUBMISSION" ] && xcrun notarytool log "$SUBMISSION" --keychain-profile "$NOTARY_PROFILE" >&2
+  exit 1
+fi
+xcrun stapler staple -q build/Finksafe.app
+codesign --verify --strict --deep build/Finksafe.app
+spctl --assess --type execute build/Finksafe.app
 
 ARCHIVE="build/Finksafe-$VERSION.zip"
 rm -f "$ARCHIVE" "$ARCHIVE.sha256"
@@ -33,6 +65,7 @@ ditto -c -k --keepParent build/Finksafe.app "$ARCHIVE"
 
 NOTES="${2:-$(git log --pretty='- %s' "$(git describe --tags --abbrev=0 2>/dev/null || git rev-list --max-parents=0 HEAD)"..HEAD)}"
 git commit -q -am "Release $VERSION"
+COMMITTED=1
 git tag -a "$TAG" -m "Finksafe $VERSION"
 git push -q origin HEAD "$TAG"
 gh release create "$TAG" "$ARCHIVE" "$ARCHIVE.sha256" --repo "$REPOSITORY" --title "Finksafe $VERSION" --notes "$NOTES"

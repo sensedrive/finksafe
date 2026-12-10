@@ -47,9 +47,10 @@ In der App:
 3. „Für 1 Stunde freigeben“ (Touch ID) – oder unter „Freigaben“ mehrere Einträge auf einmal.
 4. Im Agenten: „Liste meine Finksafe-Einträge“, „Hol die Seiten von cms.example.ch“.
 
-Signatur: `make build` nimmt die erste „Apple Development“-Identität aus dem Schlüsselbund (sonst ad-hoc,
-`FINKSAFE_SIGN_IDENTITY` überschreibt). Mit fester Identität bleibt der Tresor über Neubauten lesbar. Nach einem
-ad-hoc-Neubau zeigt die App „Tresor nicht lesbar“ → „Tresor freigeben …“ → macOS fragt einmal nach.
+Signatur: `make build` nimmt die erste „Developer ID Application“-Identität aus dem Schlüsselbund, sonst die erste
+„Apple Development“-Identität, sonst ad-hoc (`FINKSAFE_SIGN_IDENTITY` überschreibt). Mit fester Identität bleibt der
+Tresor über Neubauten lesbar. Nach einem Neubau mit anderer Identität zeigt die App „Tresor nicht lesbar“ →
+„Tresor freigeben …“ → macOS fragt einmal nach.
 
 ## Installation und Updates
 
@@ -69,18 +70,25 @@ Seitenleiste „Update x.y.z verfügbar“ mit Release-Notes, „Herunterladen�
   Tresor lesbar, und eine untergeschobene App wird nicht installiert),
 - dass die Version im Archiv zur Release passt.
 
-Releases sind mit dem Apple-Development-Zertifikat des Maintainers signiert, nicht notarisiert. Auf anderen Macs
-blockiert Gatekeeper sie; dort aus dem Quellcode bauen (`make install`). Selbst gebaute Installationen nehmen keine
-Updates fremder Teams an – das ist Absicht.
+Releases sind mit **Developer ID** signiert und von Apple **notarisiert**: Ein Download aus GitHub startet ohne
+Gatekeeper-Warnung. Selbst gebaute Installationen nehmen keine Updates fremder Teams an – das ist Absicht.
 
-**Release erstellen** (Maintainer, sauberer Arbeitsstand, `gh` angemeldet):
+**Release erstellen** (Maintainer, sauberer Arbeitsstand, `gh` angemeldet). Einmalig pro Mac:
+
+```sh
+make notarization-setup   # Developer-ID-Zertifikat (Xcode) + Notar-Zugang im Schlüsselbund (notarytool)
+```
+
+Danach je Release:
 
 ```sh
 make release VERSION=0.3.0 NOTES="- Neu: …"
 ```
 
-Das Skript setzt Version und Build-Nummer, baut und signiert, führt Unit- und Plugin-Tests aus, packt
-`Finksafe-0.3.0.zip` samt `.sha256`, committet, taggt, pusht und legt die GitHub-Release an.
+Das Skript prüft zuerst Zertifikat und Notar-Zugang, setzt dann Version und Build-Nummer, baut und signiert mit
+Zeitstempel, führt Unit- und Plugin-Tests aus, notarisiert, heftet das Ticket an (`stapler`), prüft mit Gatekeeper
+(`spctl`), packt `Finksafe-0.3.0.zip` samt `.sha256`, committet, taggt, pusht und legt die GitHub-Release an.
+Schlägt ein Schritt fehl, bleibt die Version unverändert.
 
 ## Mitgelieferte Plugins
 

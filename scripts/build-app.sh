@@ -2,17 +2,30 @@
 # Builds build/Finksafe.app (app + broker + plugins, hardened runtime) and build/bin
 # (plugin test runner, keychain probe).
 #
-# FINKSAFE_SIGN_IDENTITY: codesign identity. Default: the first "Apple Development" identity,
-# else ad-hoc ("-"). A stable identity keeps the vault readable across rebuilds; after an
-# ad-hoc rebuild the app asks you to allow keychain access again ("Tresor freigeben …").
+# FINKSAFE_SIGN_IDENTITY: codesign identity (name or SHA-1). Default: the first "Developer ID Application"
+# identity, else the first "Apple Development" identity, else ad-hoc ("-"). A stable identity keeps the vault
+# readable across rebuilds; after a rebuild with another identity the app asks you to allow keychain access
+# again ("Tresor freigeben …").
+# FINKSAFE_TIMESTAMP=1: secure timestamp (needs network; required for notarization, set by release.sh).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 IDENTITY="${FINKSAFE_SIGN_IDENTITY:-}"
+LABEL="$IDENTITY"
 if [ -z "$IDENTITY" ]; then
-  IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Apple Development: [^"]*\)".*/\1/p' | head -1)
-  IDENTITY="${IDENTITY:--}"
+  IDENTITIES=$(security find-identity -v -p codesigning 2>/dev/null || true)
+  LINE=$(grep -m1 '"Developer ID Application: ' <<<"$IDENTITIES" || grep -m1 '"Apple Development: ' <<<"$IDENTITIES" || true)
+  if [ -n "$LINE" ]; then
+    # Sign by SHA-1: a renewed certificate with the same name would make the name ambiguous.
+    IDENTITY=$(awk '{print $2}' <<<"$LINE")
+    LABEL=$(sed 's/.*"\(.*\)".*/\1/' <<<"$LINE")
+  else
+    IDENTITY="-"
+    LABEL="ad-hoc"
+  fi
 fi
+TIMESTAMP="--timestamp=none"
+[ "${FINKSAFE_TIMESTAMP:-0}" = 1 ] && TIMESTAMP="--timestamp"
 
 swift build -c release
 BIN="$(swift build -c release --show-bin-path)"
@@ -25,9 +38,9 @@ cp "$BIN/Finksafe" "$BIN/finksafe-broker" "$APP/Contents/MacOS/"
 cp plugins/*.json "$APP/Contents/Resources/plugins/"
 cp "$BIN/finksafe-plugin-test" "$BIN/finksafe-keychain-probe" build/bin/
 
-codesign --force --sign "$IDENTITY" --options runtime --identifier de.finksmart.finksafe.broker "$APP/Contents/MacOS/finksafe-broker"
-codesign --force --sign "$IDENTITY" --options runtime --identifier de.finksmart.finksafe "$APP"
+codesign --force --sign "$IDENTITY" --options runtime $TIMESTAMP --identifier de.finksmart.finksafe.broker "$APP/Contents/MacOS/finksafe-broker"
+codesign --force --sign "$IDENTITY" --options runtime $TIMESTAMP --identifier de.finksmart.finksafe "$APP"
 codesign --force --sign - --identifier de.finksmart.finksafe.plugin-test build/bin/finksafe-plugin-test
 codesign --force --sign - --identifier de.finksmart.finksafe.probe build/bin/finksafe-keychain-probe
 codesign --verify --strict --deep "$APP"
-echo "built $APP (signed with: $IDENTITY)"
+echo "built $APP (signed with: $LABEL)"

@@ -1,4 +1,4 @@
-.PHONY: build test test-plugins e2e e2e-local app install release register sandbox clean
+.PHONY: build test test-plugins e2e e2e-local app install release notarization-setup register sandbox clean
 
 COMPOSE = docker compose -f docker/compose.yml $(if $(wildcard .env),--env-file .env,)
 
@@ -41,6 +41,9 @@ install: build
 # make release VERSION=0.3.0 NOTES="…"
 release:
 	scripts/release.sh $(VERSION) "$(NOTES)"
+
+notarization-setup:
+	scripts/setup-notarization.sh
 
 clean:
 	rm -rf .build build node_modules

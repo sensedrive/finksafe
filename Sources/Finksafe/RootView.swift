@@ -338,7 +338,7 @@ struct VaultBanner: View {
                 Image(systemName: "exclamationmark.lock.fill")
                     .font(.title2)
                     .foregroundStyle(.white)
-                Text("Tresor nicht lesbar – nach einem Neubau muss macOS den Zugriff erlauben.")
+                Text("Tresor nicht lesbar – nach einem Neubau oder Signaturwechsel muss macOS den Zugriff erlauben.")
                     .fontWeight(.medium)
                     .foregroundStyle(.white)
                 Spacer()
