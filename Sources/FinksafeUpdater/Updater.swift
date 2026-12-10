@@ -85,7 +85,8 @@ public enum UpdateInstaller {
 
     /// Downloads the archive (checking the published SHA-256 if present) and unpacks it.
     /// Returns the unpacked Finksafe.app, already verified with `verify`.
-    public static func download(_ release: ReleaseInfo, into directory: URL, session: URLSession = .shared) async throws -> URL {
+    public static func download(_ release: ReleaseInfo, into directory: URL, session: URLSession = .shared,
+                                runningTeam: String? = runningTeamIdentifier()) async throws -> URL {
         let manager = FileManager.default
         try manager.createDirectory(at: directory, withIntermediateDirectories: true)
         let (temporary, response) = try await session.download(from: release.archiveURL)
@@ -108,7 +109,7 @@ public enum UpdateInstaller {
         try run("/usr/bin/ditto", ["-x", "-k", archive.path, unpacked.path])
         let app = unpacked.appendingPathComponent("Finksafe.app", isDirectory: true)
         guard manager.fileExists(atPath: app.path) else { throw UpdateError("Archiv enthält keine Finksafe.app") }
-        try verify(candidate: app, expectedVersion: release.version)
+        try verify(candidate: app, expectedVersion: release.version, runningTeam: runningTeam)
         return app
     }
 

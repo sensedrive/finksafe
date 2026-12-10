@@ -126,8 +126,13 @@ final class UpdateModel: ObservableObject {
             state = .failed("Update installiert, Neustart fehlgeschlagen – bitte Finksafe selbst neu öffnen.")
             return
         }
-        // Quitting closes the broker's stdin, which ends the broker.
-        NSApp.terminate(nil)
+        // AppKit ignores terminate while the sheet's modal session runs: close it first, quit on a later
+        // run-loop turn. Quitting closes the broker's stdin, which ends the broker.
+        showSheet = false
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(500))
+            NSApp.terminate(nil)
+        }
     }
 
     func showInFinder() {
