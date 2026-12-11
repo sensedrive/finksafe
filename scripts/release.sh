@@ -7,7 +7,7 @@
 #
 # One-time setup: scripts/setup-notarization.sh (Developer ID certificate + notarytool keychain profile).
 # FINKSAFE_SIGN_IDENTITY overrides the Developer ID identity, FINKSAFE_NOTARY_PROFILE the keychain profile
-# (default finksafe-notary). Installed apps only accept updates from the same team, so the vault stays
+# (default finksafe-notary); ASC_KEY_ID + ASC_ISSUER_ID notarize with an App Store Connect API key instead. Installed apps only accept updates from the same team, so the vault stays
 # readable after updating.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -21,14 +21,25 @@ REPOSITORY=$(/usr/libexec/PlistBuddy -c "Print :FinksafeUpdateRepository" Resour
 
 # Preflight before anything changes: signing identity and notary credentials.
 NOTARY_PROFILE="${FINKSAFE_NOTARY_PROFILE:-finksafe-notary}"
+# With an App Store Connect API key (ASC_KEY_ID + ASC_ISSUER_ID, key file ASC_KEY_PATH or the default path below)
+# notarytool needs no keychain profile. Agents and other non-interactive shells use this: they cannot read or write
+# the login keychain ("User interaction is not allowed"). Same variables as scripts/ios-testflight.sh.
+if [ -n "${ASC_KEY_ID:-}" ]; then
+  : "${ASC_ISSUER_ID:?ASC_ISSUER_ID missing}"
+  NOTARY_AUTH=(--key "${ASC_KEY_PATH:-$HOME/.appstoreconnect/private_keys/AuthKey_$ASC_KEY_ID.p8}" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID")
+  NOTARY_LABEL="App Store Connect key $ASC_KEY_ID"
+else
+  NOTARY_AUTH=(--keychain-profile "$NOTARY_PROFILE")
+  NOTARY_LABEL="keychain profile $NOTARY_PROFILE"
+fi
 if [ -z "${FINKSAFE_SIGN_IDENTITY:-}" ]; then
   LINE=$(security find-identity -v -p codesigning | grep -m1 '"Developer ID Application: ') \
     || { echo "no Developer ID Application identity – run scripts/setup-notarization.sh" >&2; exit 1; }
   FINKSAFE_SIGN_IDENTITY=$(awk '{print $2}' <<<"$LINE")
   export FINKSAFE_SIGN_IDENTITY
 fi
-xcrun notarytool history --keychain-profile "$NOTARY_PROFILE" >/dev/null \
-  || { echo "notary profile $NOTARY_PROFILE missing or invalid – run scripts/setup-notarization.sh" >&2; exit 1; }
+xcrun notarytool history "${NOTARY_AUTH[@]}" >/dev/null \
+  || { echo "notary credentials ($NOTARY_LABEL) missing or invalid – run scripts/setup-notarization.sh or set ASC_KEY_ID/ASC_ISSUER_ID" >&2; exit 1; }
 
 BUILD_NUMBER=$(( $(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" Resources/Info.plist) + 1 ))
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" -c "Set :CFBundleVersion $BUILD_NUMBER" Resources/Info.plist
@@ -47,13 +58,13 @@ grep -q '^Authority=Developer ID Application: ' <<<"$SIGNATURE" \
 NOTARY_ARCHIVE="build/Finksafe-$VERSION-notary.zip"
 ditto -c -k --keepParent build/Finksafe.app "$NOTARY_ARCHIVE"
 echo "notarizing (usually a few minutes) …"
-RESULT=$(xcrun notarytool submit "$NOTARY_ARCHIVE" --keychain-profile "$NOTARY_PROFILE" --wait --output-format json) || true
+RESULT=$(xcrun notarytool submit "$NOTARY_ARCHIVE" "${NOTARY_AUTH[@]}" --wait --output-format json) || true
 rm -f "$NOTARY_ARCHIVE"
 STATUS=$(plutil -extract status raw -o - - <<<"$RESULT" 2>/dev/null || echo "failed")
 if [ "$STATUS" != "Accepted" ]; then
   echo "notarization: $STATUS" >&2
   SUBMISSION=$(plutil -extract id raw -o - - <<<"$RESULT" 2>/dev/null || true)
-  [ -n "$SUBMISSION" ] && xcrun notarytool log "$SUBMISSION" --keychain-profile "$NOTARY_PROFILE" >&2
+  [ -n "$SUBMISSION" ] && xcrun notarytool log "$SUBMISSION" "${NOTARY_AUTH[@]}" >&2
   exit 1
 fi
 xcrun stapler staple -q build/Finksafe.app
