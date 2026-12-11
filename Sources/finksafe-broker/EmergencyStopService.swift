@@ -18,16 +18,23 @@ func refuseDuringEmergency(_ detail: String? = nil, entry: VaultEntry? = nil, re
     return emergencyReply()
 }
 
-/// Everything `lock` ends (grants, cached sessions, running requests), plus every open request: denied.
+/// Everything `lock` ends (grants, cached sessions, running requests), plus every open request: denied, every running
+/// command: killed with its process group, every open or once-approved command: dropped.
 func emergencyLockdown() {
     grants.lock(reason: .emergencyStop)
     engine.invalidateAll()
-    for request in desk.pending() {
-        guard let resolved = desk.resolve(request.id, as: .denied) else { continue }
-        logLine("finksafe-broker", "access request \(resolved.id.prefix(6))… denied (Not-Aus)")
-        audit.append(actor: emergencyActor, action: "deny_request", entry: nil, detail: "\(agentName(resolved)): \(requestSummary(resolved))",
-                     result: DenyReason.emergencyStop.rawValue, durationMs: nil)
-    }
+    let stopped = runningCommands.stopAll()
+    let dropped = commandPlans.discardAll()
+    if stopped + dropped > 0 { logLine("finksafe-broker", "emergency stop: \(stopped) running commands stopped, \(dropped) planned dropped") }
+    for request in desk.pending() { denyForEmergency(request.id) }
+}
+
+/// Denies one open request because of the Not-Aus (logged and audited); not open anymore: nothing happens.
+func denyForEmergency(_ id: String) {
+    guard let resolved = desk.resolve(id, as: .denied) else { return }
+    logLine("finksafe-broker", "\(resolved.isCommand ? "command" : "access") request \(resolved.id.prefix(6))… denied (Not-Aus)")
+    audit.append(actor: emergencyActor, action: "deny_request", entry: nil, detail: "\(agentName(resolved)): \(requestSummary(resolved))",
+                 result: DenyReason.emergencyStop.rawValue, durationMs: nil)
 }
 
 private func localDeviceName() -> String { Host.current().localizedName ?? ProcessInfo.processInfo.hostName }

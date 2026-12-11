@@ -38,7 +38,9 @@ public enum CommandRunner {
     /// Resolves argv[0] in PATH (broker PATH + /opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin), no shell, minimal env
     /// (PATH, HOME, USER, LANG, TERM=dumb) + rendered env, stdin rendered or input or /dev/null, temp files, 1 MiB cap
     /// per stream, timeout → SIGTERM, 3 s later SIGKILL (process group), both streams scrubbed with every secret of the entry.
-    public static func run(_ spec: CommandSpec, entry: VaultEntry, plugin: Plugin, input: String?, timeout: Double) async throws -> ExecResult {
+    /// `stop` (Not-Aus): SIGKILL to the process group at once, then `ExecError.stopped` instead of a result.
+    public static func run(_ spec: CommandSpec, entry: VaultEntry, plugin: Plugin, input: String?, timeout: Double,
+                           stop: CommandStop? = nil) async throws -> ExecResult {
         try CommandPlanner.validate(spec, plugin: plugin)
         guard timeout > 0 else { throw ExecError.invalidRequest("timeout") }
         return try await withCheckedThrowingContinuation { continuation in
@@ -49,7 +51,7 @@ public enum CommandRunner {
                 sigaddset(&pipeSignal, SIGPIPE)
                 pthread_sigmask(SIG_BLOCK, &pipeSignal, nil)
                 do {
-                    continuation.resume(returning: try execute(spec, entry: entry, plugin: plugin, input: input, timeout: timeout))
+                    continuation.resume(returning: try execute(spec, entry: entry, plugin: plugin, input: input, timeout: timeout, stop: stop))
                 } catch {
                     continuation.resume(throwing: error)
                 }
@@ -104,7 +106,9 @@ public enum CommandRunner {
 
     #if os(macOS) || os(Linux)
 
-    static func execute(_ spec: CommandSpec, entry: VaultEntry, plugin: Plugin, input: String?, timeout: Double) throws -> ExecResult {
+    static func execute(_ spec: CommandSpec, entry: VaultEntry, plugin: Plugin, input: String?, timeout: Double,
+                        stop: CommandStop?) throws -> ExecResult {
+        if stop?.isStopped == true { throw ExecError.stopped }
         let now = Date()
         let field = { (name: String) in try value(name, entry: entry, plugin: plugin, now: now) }
         let base = baseEnvironment
@@ -150,7 +154,10 @@ public enum CommandRunner {
         }
         let stdinData: Data? = try spec.stdin.map { Data(try ExecTemplate.render($0, field: field, file: file).utf8) } ?? input.map { Data($0.utf8) }
 
-        let raw = try spawnAndCollect(path: path, argv: argv, env: env.map { "\($0.key)=\($0.value)" }, cwd: cwd, stdin: stdinData, timeout: timeout)
+        let raw = try spawnAndCollect(path: path, argv: argv, env: env.map { "\($0.key)=\($0.value)" }, cwd: cwd, stdin: stdinData,
+                                      timeout: timeout, stop: stop)
+        // Stopped: nothing of the output goes anywhere.
+        if raw.stopped { throw ExecError.stopped }
         return finish(raw, secrets: secrets(entry: entry, plugin: plugin, now: now))
     }
 
@@ -189,6 +196,7 @@ public enum CommandRunner {
         var truncated = false
         var status: Int32?
         var timedOut = false
+        var stopped = false
         var durationMs = 0
     }
 
@@ -225,7 +233,8 @@ public enum CommandRunner {
 
     static func monotonic() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1e9 }
 
-    static func spawnAndCollect(path: String, argv: [String], env: [String], cwd: String, stdin: Data?, timeout: Double) throws -> Raw {
+    static func spawnAndCollect(path: String, argv: [String], env: [String], cwd: String, stdin: Data?, timeout: Double,
+                                stop: CommandStop? = nil) throws -> Raw {
         let output = try makePipe()
         let errors = try makePipe()
         let input: (read: Int32, write: Int32)
@@ -295,6 +304,14 @@ public enum CommandRunner {
             }
             if status != nil, outFD < 0, errFD < 0 { break }
             let now = monotonic()
+            if !raw.stopped, stop?.isStopped == true {
+                // Not-Aus: no grace period, the whole group goes now.
+                raw.stopped = true
+                if killAt == nil {
+                    killAt = now
+                    kill(-pid, SIGKILL)
+                }
+            }
             if termAt == nil, killAt == nil, now - started >= timeout {
                 raw.timedOut = true
                 termAt = now
@@ -406,7 +423,8 @@ public enum CommandRunner {
 
     #else
 
-    static func execute(_ spec: CommandSpec, entry: VaultEntry, plugin: Plugin, input: String?, timeout: Double) throws -> ExecResult {
+    static func execute(_ spec: CommandSpec, entry: VaultEntry, plugin: Plugin, input: String?, timeout: Double,
+                        stop: CommandStop?) throws -> ExecResult {
         throw ExecError.spawnFailed("not supported on this platform")
     }
 
