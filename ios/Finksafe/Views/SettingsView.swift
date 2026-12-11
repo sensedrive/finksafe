@@ -3,6 +3,7 @@ import UserNotifications
 
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
+    @Environment(SyncModel.self) private var sync
     @Environment(\.scenePhase) private var scenePhase
     @State private var confirmUnpair = false
 
@@ -25,6 +26,16 @@ struct SettingsView: View {
                     stacked("Name", pairing.mac)
                     stacked("Adresse", pairing.origin.absoluteString)
                 }
+            }
+
+            Section {
+                NavigationLink {
+                    SyncSettingsView()
+                } label: {
+                    LabeledContent("Tresor synchronisieren", value: syncText)
+                }
+            } footer: {
+                Text("Liest den Tresor deiner Rechner aus einem gemeinsamen Ordner. Werte kopierst du mit Face ID.")
             }
 
             Section {
@@ -93,6 +104,14 @@ struct SettingsView: View {
                 .textSelection(.enabled)
         }
         .padding(.vertical, 2)
+    }
+
+    private var syncText: String {
+        switch sync.phase {
+        case .setup: "aus"
+        case .waiting: "wartet"
+        case .joined: "an"
+        }
     }
 
     private var notificationText: String {

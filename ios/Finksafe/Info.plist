@@ -43,7 +43,7 @@
 	<key>NSCameraUsageDescription</key>
 	<string>Finksafe scannt den Kopplungscode, den dein Mac anzeigt.</string>
 	<key>NSFaceIDUsageDescription</key>
-	<string>Mit Face ID gibst du Zugriffe für deine Agenten frei.</string>
+	<string>Mit Face ID gibst du Zugriffe für deine Agenten frei und öffnest den Tresor.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Finksafe verbindet sich mit Finksafe auf deinem Mac.</string>
 	<key>UIApplicationSceneManifest</key>

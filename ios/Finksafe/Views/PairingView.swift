@@ -98,7 +98,7 @@ struct PairingView: View {
             .labelStyle(.titleAndIcon)
             .buttonBorderShape(.capsule)
 
-            Text("Die Verbindung läuft über dein Tailnet. Auf dem iPhone liegen keine Passwörter – nur zwei Schlüssel, die Freigaben unterschreiben.")
+            Text("Die Verbindung läuft über dein Tailnet. Freigaben unterschreibt ein Schlüssel, der den Secure Enclave dieses iPhones nie verlässt.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)

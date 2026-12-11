@@ -1,4 +1,4 @@
-import CryptoKit
+import Crypto
 import Foundation
 
 /// RFC 6238 time-based one-time passwords, as used by authenticator apps.

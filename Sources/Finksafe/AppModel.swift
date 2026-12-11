@@ -351,6 +351,55 @@ final class AppModel: ObservableObject {
         report(await call("deny_request", ["id": request.id]), success: "Anfrage von \(request.agentName) abgelehnt.")
     }
 
+    // MARK: Synchronisation
+
+    /// Touch ID, then `sync_create`: this device founds the sync group in `folder`.
+    func createSync(folder: URL, name: String) async -> Bool {
+        guard await authenticate("einen neuen Sync-Verbund im Ordner „\(folder.lastPathComponent)“ anlegen") else { return false }
+        return report(await call("sync_create", ["folder": folder.path, "name": name]),
+                      success: "Verbund angelegt – weitere Geräte können jetzt beitreten.", messages: syncMessage)
+    }
+
+    /// Touch ID, then `sync_join`: writes this device's member file; it stays pending until another member approves.
+    func joinSync(folder: URL, name: String) async -> Bool {
+        guard await authenticate("dem Sync-Verbund im Ordner „\(folder.lastPathComponent)“ beitreten") else { return false }
+        return report(await call("sync_join", ["folder": folder.path, "name": name]),
+                      success: "Beitritt angefragt – jetzt auf einem Gerät im Verbund den Prüfcode vergleichen und zulassen.",
+                      messages: syncMessage)
+    }
+
+    /// Touch ID, then `sync_approve`. The caller has let the user compare the fingerprint.
+    func approveSyncMember(_ request: SyncJoinRequest) async -> Bool {
+        guard await authenticate("„\(request.name)“ in den Sync-Verbund aufnehmen") else { return false }
+        return report(await call("sync_approve", ["member": request.id]),
+                      success: "„\(request.name)“ zugelassen – das Gerät holt sich den Tresor beim nächsten Abgleich.",
+                      messages: syncMessage)
+    }
+
+    /// Touch ID, then `sync_remove`: revokes the member and rotates the vault key. Also used to reject a join request.
+    func removeSyncMember(id: String, name: String, pending: Bool) async {
+        let reason = pending ? "Beitrittsanfrage von „\(name)“ ablehnen" : "„\(name)“ aus dem Sync-Verbund entfernen"
+        guard await authenticate(reason) else { return }
+        report(await call("sync_remove", ["member": id]),
+               success: pending ? "Anfrage von „\(name)“ abgelehnt." : "„\(name)“ entfernt – der Tresorschlüssel wurde gewechselt.",
+               messages: syncMessage)
+    }
+
+    /// Touch ID, then `sync_leave`: drops the sync state on this device; vault and folder files stay.
+    func leaveSync() async {
+        guard await authenticate("den Sync-Verbund verlassen") else { return }
+        report(await call("sync_leave"), success: "Verbund verlassen – dieser Rechner synchronisiert nicht mehr.", messages: syncMessage)
+    }
+
+    func syncNow() async {
+        switch await call("sync_now") {
+        case .ok:
+            if let error = status.sync?.lastError { show(syncMessage(error), .failure) } else { show("Synchronisiert.", .success) }
+        case .failure(let code):
+            show(syncMessage(code), .failure)
+        }
+    }
+
     /// `not_configured` here means the Fernfreigabe, not an entry's credentials.
     private func remoteMessage(_ code: String) -> String {
         code == "not_configured" ? "Fernfreigabe nicht eingerichtet – zuerst die Einstellungen sichern." : brokerMessage(code)

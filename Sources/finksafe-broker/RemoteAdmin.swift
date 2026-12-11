@@ -34,9 +34,16 @@ func verifyLoginPassword(_ password: String) -> Bool {
 /// Request-channel op `remote_admin` (see README „Fernfreigabe per Terminal“).
 func remoteAdmin(_ request: JSON, record: (VaultEntry?, String?, String) -> Void) async -> JSON {
     guard case .string(let action)? = request["action"],
-          ["status", "setup", "enroll", "test_push", "delete_passkey", "disable", "pair", "apns", "delete_device"].contains(action) else {
+          ["status", "setup", "enroll", "test_push", "delete_passkey", "disable", "pair", "apns", "delete_device",
+           "sync_status", "sync_create", "sync_join", "sync_approve", "sync_remove", "sync_leave", "sync_now"].contains(action) else {
         record(nil, "unbekannte Aktion", "invalid_request")
         return statusReply("invalid_request")
+    }
+
+    if action == "sync_status" {
+        // Names, fingerprints, folder – no keys.
+        record(nil, "sync_status", "ok")
+        return .object(["status": .string("ok"), "sync": syncStatusJSON()])
     }
 
     if action == "status" {
@@ -76,7 +83,7 @@ func remoteAdmin(_ request: JSON, record: (VaultEntry?, String?, String) -> Void
     func run(_ op: String, _ params: [String: JSON] = [:]) -> JSON {
         var object = params
         object["op"] = .string(op)
-        return handleRemote(op, .object(object)) ?? failure("unknown_op")
+        return handle(.object(object))
     }
     func outcome(_ reply: JSON, _ extra: (JSON) -> [String: JSON] = { _ in [:] }) -> JSON {
         if case .bool(false)? = reply["ok"] {
@@ -139,6 +146,14 @@ func remoteAdmin(_ request: JSON, record: (VaultEntry?, String?, String) -> Void
     case "delete_passkey":
         guard case .string(let id)? = request["id"] else { return statusReply("invalid_request") }
         return outcome(run("remote_credential_delete", ["id": .string(id)])) { _ in remoteSummary() }
+
+    case "sync_create", "sync_join", "sync_approve", "sync_remove", "sync_leave", "sync_now":
+        // Sync file IO runs synchronously on the control path; fine for these rare, human-triggered actions.
+        var params: [String: JSON] = [:]
+        for key in ["folder", "name", "member"] { if let value = request[key] { params[key] = value } }
+        return outcome(run(action, params)) { reply in
+            ["sync": reply["sync"] ?? .null, "fingerprint": reply["fingerprint"] ?? .null]
+        }
 
     default: // disable
         return outcome(run("remote_disable"))

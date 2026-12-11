@@ -257,6 +257,7 @@ guard Loopback.start(listener, on: serverQueue) else {
 }
 logLine("finksafe-broker", "profile \(profile.name), \(plugins.count) plugins, vault \(vault.readable ? "ok" : "unreadable"), listening on 127.0.0.1:\(profile.brokerPort), locked")
 ApprovalServer.startEventually(port: profile.approvalPort)
+startSyncTimer()
 
 // MARK: control channel (app)
 
@@ -327,6 +328,7 @@ func statusPayload() -> [String: JSON] {
         "entries": .array(entries), "grants": .array(activeGrants), "agent_keys": .array(keys), "last_activity": .null,
     ]
     payload.merge(remoteStatus()) { _, new in new }
+    payload["sync"] = syncStatusJSON()
     if let last = lastActivity.snapshot() {
         payload["last_activity"] = .object(["label": .string(last.label), "seconds_ago": .number(Double(last.secondsAgo))])
     }
@@ -589,14 +591,14 @@ func handle(_ request: JSON) -> JSON {
         }
 
     default:
-        return handleRemote(op, request) ?? failure("unknown_op")
+        return handleRemote(op, request) ?? handleSync(op, request) ?? failure("unknown_op")
     }
 }
 
 /// App actions in the audit log; names come from the vault state before the action (deletions).
 func auditAppAction(_ request: JSON, _ response: JSON, before: VaultData, started: Date) {
     // Approvals and denials write their own records (with the requesting agent).
-    guard case .string(let op)? = request["op"], !["status", "audit_log", "delete_vault", "approve_request", "deny_request"].contains(op) else { return }
+    guard case .string(let op)? = request["op"], !["status", "audit_log", "delete_vault", "approve_request", "deny_request", "sync_status"].contains(op) else { return }
     let after = vault.snapshot()
     func entry(_ id: String?) -> (id: String, name: String)? {
         guard let id, let found = after.entries.first(where: { $0.id == id }) ?? before.entries.first(where: { $0.id == id }) else { return nil }
@@ -638,6 +640,11 @@ func auditAppAction(_ request: JSON, _ response: JSON, before: VaultData, starte
     case "remote_credential_delete", "remote_credential_rename":
         target = nil
         detail = before.remote?.credentials.first { $0.id == requestID }?.name ?? requestID
+    case "sync_create", "sync_join":
+        detail = request["folder"].map { URL(fileURLWithPath: $0.text).lastPathComponent }
+    case "sync_approve", "sync_remove":
+        detail = syncEngine.status().members.first { $0.id == request["member"]?.text }?.name
+            ?? syncEngine.status().pending.first { $0.id == request["member"]?.text }?.name ?? request["member"]?.text
     case "remote_pair":
         detail = "Kopplungslink erstellt"
     case "remote_apns_save":
@@ -669,6 +676,7 @@ let controlThread = Thread {
         let before = vault.snapshot()
         var response = handle(request)
         auditAppAction(request, response, before: before, started: started)
+        if case .string(let op)? = request["op"], syncTriggeringOps.contains(op), response["ok"] != .bool(false) { scheduleSync(op) }
         if case .object(var object) = response, let id = request["id"] {
             object["id"] = id
             response = .object(object)

@@ -1,4 +1,4 @@
-import CryptoKit
+import Crypto
 import Foundation
 
 /// Signatures of paired iPhones (Secure Enclave P-256 keys).

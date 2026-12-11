@@ -10,6 +10,7 @@ struct FinksafeApp: App {
         WindowGroup {
             RootView()
                 .environment(AppModel.shared)
+                .environment(SyncModel.shared)
                 .environment(\.locale, Locale(identifier: "de_DE"))
         }
     }

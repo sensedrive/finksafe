@@ -93,6 +93,12 @@ func auditActionLabel(_ action: String) -> String {
     case "create_agent_key": return "Agentenschlüssel erstellt"
     case "revoke_agent_key": return "Agentenschlüssel widerrufen"
     case "reload_vault": return "Tresor freigegeben"
+    case "sync_create": return "Sync-Verbund angelegt"
+    case "sync_join": return "Sync-Beitritt angefragt"
+    case "sync_approve": return "Gerät zugelassen"
+    case "sync_remove": return "Gerät entfernt"
+    case "sync_leave": return "Sync-Verbund verlassen"
+    case "sync_overwritten": return "Änderung beim Abgleich überschrieben"
     default: return action
     }
 }

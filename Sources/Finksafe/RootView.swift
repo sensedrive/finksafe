@@ -7,6 +7,7 @@ enum SidebarItem: Hashable {
     case agentKeys
     case auditLog
     case remote
+    case sync
 }
 
 enum EditorRequest: Identifiable {
@@ -97,6 +98,8 @@ struct RootView: View {
             AuditLogView(feed: auditFeed).navigationTitle("Protokoll")
         case .remote:
             RemoteCredentialListView().navigationTitle("Fernfreigabe")
+        case .sync:
+            SyncDeviceListView().navigationTitle("Synchronisation")
         }
     }
 
@@ -124,6 +127,8 @@ struct RootView: View {
             }
         case .remote:
             RemoteSetupView()
+        case .sync:
+            SyncSetupView()
         }
     }
 
@@ -188,6 +193,11 @@ struct SidebarView: View {
                 Label("Fernfreigabe", systemImage: "iphone.radiowaves.left.and.right")
                     .badge(model.status.pendingRequests.count)
                     .tag(SidebarItem.remote)
+            }
+            Section("Geräte") {
+                Label("Synchronisation", systemImage: "arrow.triangle.2.circlepath")
+                    .badge(model.status.sync?.joined == true ? model.status.sync?.pending.count ?? 0 : 0)
+                    .tag(SidebarItem.sync)
             }
         }
         .listStyle(.sidebar)

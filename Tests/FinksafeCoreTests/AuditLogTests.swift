@@ -1,4 +1,4 @@
-import CryptoKit
+import Crypto
 import FinksafeCore
 import XCTest
 

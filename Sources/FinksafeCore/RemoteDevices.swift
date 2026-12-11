@@ -1,4 +1,4 @@
-import CryptoKit
+import Crypto
 import Foundation
 
 /// An iPhone paired for Fernfreigabe (public keys only; the private keys stay in its Secure Enclave).

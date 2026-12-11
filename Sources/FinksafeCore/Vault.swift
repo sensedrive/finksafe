@@ -1,9 +1,12 @@
-import CryptoKit
+import Crypto
 import Foundation
 import Security
 
 public struct VaultEntry: Codable, Sendable, Equatable {
+    /// Agent-facing slug; unique within the vault.
     public var id: String
+    /// Sync identity (base64url of 12 random bytes); never changes.
+    public var uid: String
     public var name: String
     public var plugin: String
     /// All non-passkey field values, secrets included. TOTP values are stored as canonical otpauth URIs.
@@ -11,14 +14,33 @@ public struct VaultEntry: Codable, Sendable, Equatable {
     public var passkeys: [String: StoredPasskey]
     public var created: Date
 
-    public init(id: String, name: String, plugin: String, values: [String: String], passkeys: [String: StoredPasskey], created: Date) {
+    public init(id: String, name: String, plugin: String, values: [String: String], passkeys: [String: StoredPasskey], created: Date,
+                uid: String = VaultEntry.newUID()) {
         self.id = id
+        self.uid = uid
         self.name = name
         self.plugin = plugin
         self.values = values
         self.passkeys = passkeys
         self.created = created
     }
+
+    private enum CodingKeys: String, CodingKey { case id, uid, name, plugin, values, passkeys, created }
+
+    /// Vaults written before sync have no uid; the first sync stores the generated one.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        uid = try container.decodeIfPresent(String.self, forKey: .uid) ?? Self.newUID()
+        name = try container.decode(String.self, forKey: .name)
+        plugin = try container.decode(String.self, forKey: .plugin)
+        values = try container.decode([String: String].self, forKey: .values)
+        passkeys = try container.decode([String: StoredPasskey].self, forKey: .passkeys)
+        created = try container.decode(Date.self, forKey: .created)
+    }
+
+    /// base64url of 12 random bytes.
+    public static func newUID() -> String { SecureRandom.token(12) }
 }
 
 public struct StoredAgentKey: Codable, Sendable, Equatable {
@@ -45,6 +67,8 @@ public struct VaultData: Codable, Sendable, Equatable {
     public var auditKey: String?
     /// Fernfreigabe settings and enrolled passkeys; nil while not configured.
     public var remote: RemoteSettings?
+    /// Sync membership and merged records; nil while not syncing.
+    public var sync: SyncState?
 
     public init() {}
 

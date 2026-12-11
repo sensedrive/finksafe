@@ -21,6 +21,13 @@ nächsten Start der App gesperrt. Gib das Passwort nur in einem eigenen Terminal
   finksafe-cli remote delete-device <id>
   finksafe-cli remote disable
 
+  finksafe-cli sync status                  Tresor-Synchronisation: Geräte, Beitrittsanfragen, letzter Abgleich
+  finksafe-cli sync create <ordner> [--name N]   neuen Verbund im Sync-Ordner anlegen (iCloud Drive, Syncthing …)
+  finksafe-cli sync join <ordner> [--name N]     Beitritt anfragen; zeigt den Prüfcode zum Vergleichen
+  finksafe-cli sync approve <id>            Beitritt zulassen – nur nach Vergleich des Prüfcodes
+  finksafe-cli sync remove <id>             Gerät entfernen (neuer Tresorschlüssel) bzw. Anfrage ablehnen
+  finksafe-cli sync now | leave
+
   --password-stdin   Passwort (und ggf. ntfy-Token) zeilenweise von stdin statt vom Terminal
   FINKSAFE_BROKER    host:port des Brokers (Standard 127.0.0.1:47123)
 """
@@ -151,6 +158,13 @@ func message(for code: String, detail: String?) -> String {
     case "invalid_key_id": "Ungültige Key-ID (10 Zeichen, A–Z und 0–9)."
     case "invalid_apns_key": "Die .p8-Datei ist kein gültiger APNs-Schlüssel."
     case "invalid_topic": "Ungültiges Topic (Bundle-ID der iPhone-App)."
+    case "folder_missing": "Ordner fehlt oder ist nicht erreichbar."
+    case "folder_not_initialized": "In diesem Ordner gibt es noch keinen Verbund – zuerst auf einem Gerät: finksafe-cli sync create <ordner>."
+    case "folder_in_use": "In diesem Ordner gibt es schon einen Verbund – finksafe-cli sync join <ordner>."
+    case "already_configured": "Dieses Gerät ist schon in einem Verbund – zuerst finksafe-cli sync leave."
+    case "not_a_member": "Dieses Gerät ist noch nicht zugelassen."
+    case "unknown_member": "Unbekanntes Gerät – die id zeigt finksafe-cli sync status."
+    case "io_failed": "Der Sync-Ordner ist nicht les- oder schreibbar."
     case "unknown_device": "Unbekanntes Gerät – die id zeigt finksafe-cli remote status."
     default: "Fehler: \(code)"
     }
@@ -209,6 +223,67 @@ func printQR(_ text: String) {
 }
 
 // MARK: commands
+
+func syncSummary(_ sync: [String: Any]?) {
+    guard let sync else {
+        print("Synchronisation: nicht eingerichtet – finksafe-cli sync create <ordner> oder sync join <ordner>")
+        return
+    }
+    print("Synchronisation: \(sync["joined"] as? Bool == true ? "aktiv" : "wartet auf Zulassung")")
+    print("  Ordner: \(sync["folder"] as? String ?? "?")")
+    print("  Dieses Gerät: \(sync["device_name"] as? String ?? "?")  Prüfcode \(sync["fingerprint"] as? String ?? "?")")
+    for member in sync["members"] as? [[String: Any]] ?? [] {
+        let me = member["self"] as? Bool == true ? " (dieses)" : ""
+        print("    \(member["name"] as? String ?? "?")\(me)  \(member["platform"] as? String ?? "?")  \(member["fingerprint"] as? String ?? "")  zuletzt \(member["last_seen"] as? String ?? "–")  id \(member["id"] as? String ?? "?")")
+    }
+    let pending = sync["pending"] as? [[String: Any]] ?? []
+    if !pending.isEmpty {
+        print("  Beitrittsanfragen (Prüfcode mit dem anderen Gerät vergleichen, dann: finksafe-cli sync approve <id>):")
+        for member in pending {
+            print("    \(member["name"] as? String ?? "?")  \(member["platform"] as? String ?? "?")  Prüfcode \(member["fingerprint"] as? String ?? "?")  id \(member["id"] as? String ?? "?")")
+        }
+    }
+    if let error = sync["last_error"] as? String { print("  Letzter Fehler: \(error)") }
+    if let last = sync["last_sync"] as? String { print("  Letzter Abgleich: \(last)") }
+}
+
+if arguments.first == "sync" {
+    arguments.removeFirst()
+    let command = arguments.isEmpty ? "status" : arguments.removeFirst()
+    let name = value("--name")
+    switch command {
+    case "status":
+        let answer = call(["op": "remote_admin", "action": "sync_status"])
+        guard answer["status"] as? String == "ok" else { fail(message(for: answer["status"] as? String ?? "?", detail: nil)) }
+        syncSummary(answer["sync"] as? [String: Any])
+    case "create", "join":
+        guard let folder = arguments.first else { fail("sync \(command) <ordner>", code: 64) }
+        let path = (folder as NSString).expandingTildeInPath
+        var params: [String: Any] = ["folder": URL(fileURLWithPath: path).standardizedFileURL.path]
+        if let name { params["name"] = name }
+        let answer = admin("sync_\(command)", params, timeout: 120)
+        if command == "join" {
+            print("Beitritt angefragt. Prüfcode dieses Geräts: \(answer["fingerprint"] as? String ?? "?")")
+            print("Auf einem Gerät des Verbunds zulassen (Mac-App „Synchronisation“ oder finksafe-cli sync approve <id>),")
+            print("nachdem du dort denselben Prüfcode siehst.")
+        } else {
+            print("✓ Verbund angelegt")
+        }
+        syncSummary(answer["sync"] as? [String: Any])
+    case "approve", "remove":
+        guard let id = arguments.first else { fail("sync \(command) <id> – die id zeigt finksafe-cli sync status", code: 64) }
+        let answer = admin("sync_\(command)", ["member": id], timeout: 120)
+        print(command == "approve" ? "✓ Gerät zugelassen" : "✓ Gerät entfernt – neuer Tresorschlüssel; Zugangsdaten, die das Gerät kannte, beim Dienst ändern")
+        syncSummary(answer["sync"] as? [String: Any])
+    case "now", "leave":
+        let answer = admin("sync_\(command)", [:], timeout: 120)
+        print(command == "now" ? "✓ abgeglichen" : "✓ Verbund verlassen (Dateien im Ordner bleiben)")
+        syncSummary(answer["sync"] as? [String: Any])
+    default:
+        fail("unbekannter Befehl „sync \(command)“ – finksafe-cli --help", code: 64)
+    }
+    exit(0)
+}
 
 guard arguments.first == "remote" else { fail("unbekannter Befehl – finksafe-cli --help", code: 64) }
 arguments.removeFirst()

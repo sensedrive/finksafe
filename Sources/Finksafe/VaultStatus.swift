@@ -13,6 +13,8 @@ struct VaultStatus {
     var remote: RemoteStatus?
     /// Open `request_access` requests, oldest first.
     var pendingRequests: [PendingRequest] = []
+    /// Vault synchronisation; nil = this device is in no sync group.
+    var sync: SyncStatus?
 
     static let empty = VaultStatus()
 
@@ -27,6 +29,7 @@ struct VaultStatus {
         vaultReadable = reply["vault"] as? String != "unreadable"
         remote = (reply["remote"] as? [String: Any]).flatMap(RemoteStatus.init)
         pendingRequests = (reply["pending_requests"] as? [[String: Any]] ?? []).compactMap(PendingRequest.init)
+        sync = (reply["sync"] as? [String: Any]).flatMap(SyncStatus.init)
     }
 
     private init() {}
@@ -307,6 +310,106 @@ struct PendingRequest: Identifiable, Hashable {
         minutes = intValue(dict["minutes"]) ?? 60
         reason = dict["reason"] as? String ?? ""
         expiresIn = intValue(dict["expires_in"]) ?? 0
+    }
+}
+
+/// `sync` object of the status. Holds no key material, only ids, names and fingerprints.
+struct SyncStatus: Hashable {
+    let folder: String
+    let deviceID: String
+    let deviceName: String
+    /// False while this device waits for another member to approve it.
+    let joined: Bool
+    /// This device's fingerprint, compared by the human before approving.
+    let fingerprint: String
+    let members: [SyncDevice]
+    let pending: [SyncJoinRequest]
+    let lastSync: Date?
+    /// Error code (or text) of the last failed sync run; nil after a successful one.
+    let lastError: String?
+
+    init?(_ dict: [String: Any]) {
+        guard let folder = dict["folder"] as? String else { return nil }
+        self.folder = folder
+        deviceID = dict["device_id"] as? String ?? ""
+        deviceName = dict["device_name"] as? String ?? ""
+        joined = dict["joined"] as? Bool ?? false
+        fingerprint = dict["fingerprint"] as? String ?? ""
+        members = (dict["members"] as? [[String: Any]] ?? []).compactMap(SyncDevice.init)
+        pending = (dict["pending"] as? [[String: Any]] ?? []).compactMap(SyncJoinRequest.init)
+        lastSync = (dict["last_sync"] as? String).flatMap(parseDate)
+        lastError = (dict["last_error"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+    }
+}
+
+/// Member of the sync group (`sync.members`).
+struct SyncDevice: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let platform: String
+    let fingerprint: String
+    let isSelf: Bool
+    let revoked: Bool
+    /// When its device document was last written; nil = never.
+    let lastSeen: Date?
+
+    init?(_ dict: [String: Any]) {
+        guard let id = dict["id"] as? String else { return nil }
+        self.id = id
+        name = dict["name"] as? String ?? id
+        platform = dict["platform"] as? String ?? ""
+        fingerprint = dict["fingerprint"] as? String ?? ""
+        isSelf = dict["self"] as? Bool ?? false
+        revoked = dict["revoked"] as? Bool ?? false
+        lastSeen = (dict["last_seen"] as? String).flatMap(parseDate)
+    }
+}
+
+/// Device asking to join (`sync.pending`): it wrote its member file but has no key envelope yet.
+struct SyncJoinRequest: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let platform: String
+    let fingerprint: String
+
+    init?(_ dict: [String: Any]) {
+        guard let id = dict["id"] as? String else { return nil }
+        self.id = id
+        name = dict["name"] as? String ?? id
+        platform = dict["platform"] as? String ?? ""
+        fingerprint = dict["fingerprint"] as? String ?? ""
+    }
+}
+
+/// SF Symbol for a sync platform (`macos`, `linux`, `ios`).
+func syncPlatformSymbol(_ platform: String) -> String {
+    switch platform {
+    case "linux": return "server.rack"
+    case "ios": return "iphone"
+    default: return "desktopcomputer"
+    }
+}
+
+func syncPlatformLabel(_ platform: String) -> String {
+    switch platform {
+    case "macos": return "Mac"
+    case "linux": return "Linux"
+    case "ios": return "iPhone"
+    default: return platform.isEmpty ? "Gerät" : platform
+    }
+}
+
+/// German text for a sync error code; unknown codes fall back to `brokerMessage`.
+func syncMessage(_ code: String) -> String {
+    switch code {
+    case "not_configured": return "Synchronisation nicht eingerichtet."
+    case "folder_missing": return "Sync-Ordner nicht gefunden – ist er auf diesem Gerät vorhanden und schon synchronisiert?"
+    case "folder_not_initialized": return "In diesem Ordner gibt es noch keinen Verbund – auf dem ersten Gerät „Neuen Verbund anlegen“ wählen oder warten, bis der Sync-Dienst den Ordner vollständig geladen hat."
+    case "already_configured": return "Dieses Gerät ist schon in einem Verbund – zuerst „Verbund verlassen …“."
+    case "not_a_member": return "Dieses Gerät ist noch nicht zugelassen und kann deshalb selbst niemanden zulassen oder entfernen."
+    case "unknown_member": return "Gerät nicht gefunden – es ist nicht mehr im Verbund."
+    case "vault_unreadable": return "Tresor nicht lesbar – die Synchronisation pausiert, bis der Zugriff wieder erlaubt ist."
+    default: return brokerMessage(code)
     }
 }
 

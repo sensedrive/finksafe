@@ -1,4 +1,4 @@
-import CryptoKit
+import Crypto
 import Foundation
 
 /// Relying-party side of WebAuthn for Fernfreigabe: ES256 (P-256) only, attestation "none" accepted,
