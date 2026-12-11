@@ -169,7 +169,10 @@ func answer(_ request: JSON) async -> JSON {
         // Only method and validated path are logged: never bodies, queries or responses.
         lastActivity.record("request \(entry.name) \(routed.method) \(routed.path) → \(result)")
         logLine("finksafe-broker", "request \(entry.id) \(routed.method) \(routed.path) -> \(result)")
-        record(entry, "\(routed.method) \(routed.path)", result)
+        var notes: [String] = []
+        if case .number(let count)? = reply["redacted"] { notes.append("\(Int(count)) geschwärzt") }
+        if reply["withheld"] != nil { notes.append("Binärdaten zurückgehalten") }
+        record(entry, ([("\(routed.method) \(routed.path)")] + notes).joined(separator: " · "), result)
         return reply
 
     case "unlock":

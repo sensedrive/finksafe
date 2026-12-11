@@ -66,7 +66,10 @@ const TOOLS = [
       '(Passwort, 2FA, Passkey, Token) und hängt die Anmeldung an; du siehst sie nie und setzt keinen Authorization-Header. ' +
       'path ist relativ zur Basis-URL des Eintrags und muss zu seinen allow-Mustern passen ' +
       '(z. B. Payload "/api/pages", Directus "/items/articles", Hetzner "/servers", DigitalOcean "/droplets"). ' +
-      'Antwort: status "ok" mit http_status, content_type und body (Antwort der Seite; Geheimnisse als [redacted]). ' +
+      'Antwort: status "ok" mit http_status, content_type und body (Antwort der Seite). Zugangsdaten in der Antwort ' +
+      '(Passwörter, Tokens, Verbindungs-URIs mit Passwort, private Schlüssel, Registry-Auths) ersetzt Finksafe immer durch [redacted]; ' +
+      'redacted nennt ihre Anzahl. Nicht prüfbare Binärdaten (Archive, PDFs) gibt es nicht, dann steht withheld da. ' +
+      'Versuche nicht, geschwärzte Werte auf anderem Weg zu beschaffen. ' +
       'Andere status: locked/expired (Mensch muss freigeben oder unlock), not_configured, invalid_request, login_failed, unavailable. ' +
       'http_status 401/403 heißt: der Zugang darf das nicht.',
     inputSchema: {
@@ -227,6 +230,8 @@ async function callTool(name, args = {}) {
       if (reply.status !== 'ok') return { status: reply.status };
       const result = { status: 'ok', http_status: reply.http_status, content_type: reply.content_type ?? null, body: reply.body ?? null };
       if (reply.body_base64) result.body_base64 = reply.body_base64;
+      if (typeof reply.redacted === 'number') result.redacted = reply.redacted;
+      if (typeof reply.withheld === 'string') result.withheld = reply.withheld;
       return result;
     }
     case 'unlock': {

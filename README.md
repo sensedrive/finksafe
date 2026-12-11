@@ -277,10 +277,21 @@ npx -y @modelcontextprotocol/inspector --cli node mcp/finksafe-mcp.mjs \
 Finksafe garantiert für `request`:
 - Ziel ist immer die Basis-URL des Eintrags (https; http nur für localhost), der Pfad muss zu den `allow`-Mustern des
   Plugins passen; `..`, `//`, `?`, `#`, `%` im Pfad werden abgewiesen. Keine Redirects, keine Proxies.
-- Anmeldedaten hängt der Broker an. Passwörter, Tokens, OTP-Geheimnisse, Session-Werte und Cookies werden in
-  Antworten durch `[redacted]` ersetzt.
-- Was die Seite antwortet, geht ansonsten unverändert an den Agenten (z. B. Inhalte, auch Root-Passwörter, die
-  Hetzner bei `reset_password` liefert). Was erlaubt ist, entscheidet der Zugang selbst (Rolle, Token-Rechte).
+- Anmeldedaten hängt der Broker an. Agenten sehen **keine Zugangsdaten** – weder die des Eintrags noch solche, die
+  eine API ausliefert (Datenbank-Passwörter, Verbindungs-URIs mit Passwort, Registry-Auths, Root-Passwörter, private
+  Schlüssel, Tokens). Jede Antwort jedes Plugins läuft durch die Schwärzung im Broker
+  ([ADR 0001](docs/adr/0001-agenten-sehen-keine-zugangsdaten.md), [ADR 0002](docs/adr/0002-schwaerzung-zentral-und-im-zweifel-mehr.md)):
+  - bekannte Geheimnisse des Eintrags und der Sitzung, auch base64-, base64url- und URL-kodiert;
+  - Werte unter Zugangsdaten-Schlüsseln (`password`, `root_password`, `secret`, `token`, `auth`, `credentials`,
+    `private_key`, `api_key`, … und `redact_keys` des Plugins);
+  - Zugangsdaten-Formen in jedem Text: Passwort in URLs (`postgresql://doadmin:[redacted]@host…` – Nutzer und Host
+    bleiben lesbar), private Schlüssel, JWTs, bekannte Token-Formate (DigitalOcean, GitHub, GitLab, Slack, Stripe,
+    OpenAI/Anthropic, Google), `password=…`, `Authorization: Bearer …`.
+  `redacted` in der Antwort nennt die Anzahl, das Audit-Log ebenso. Binärdaten, die sich nicht prüfen lassen (Archive,
+  PDFs, `application/octet-stream`), werden nicht ausgeliefert (`withheld`); Bilder, Audio, Video und Schriften schon.
+- Im Zweifel wird mehr geschwärzt (z. B. ein Datum unter `password_updated_at`). Was die Schwärzung nicht erkennen
+  kann: ein Passwort ohne erkennbaren Schlüssel und ohne bekanntes Format mitten in Fließtext. Was erlaubt ist,
+  entscheidet weiter der Zugang (Rolle, Token-Rechte) – was der Agent davon *sieht*, entscheidet Finksafe.
 
 ## Plugins entwickeln
 
@@ -328,13 +339,16 @@ Referenz:
 - **Passkey-Schritte:** `{"passkey_assert": {"field": "passkey", "options": "{opts}"}, "as": "assertion"}` im Login;
   `{"passkey_create": …, "as": "credential"}` in `passkey_registration` (läuft nach dem Login).
 - **`auth`:** `headers`, `query`, `cookies: true` – auf jede durchgereichte Anfrage angewendet.
+- **`redact_keys`:** zusätzliche Schlüssel, deren Werte nie zum Agenten gehen (z. B. `["kiosk_pin"]`). Die
+  eingebauten Zugangsdaten-Schlüssel und -Formen gelten immer; ein Plugin kann sie nicht abschalten.
 - **`session`:** `ttl` (Sekunden, Standard 600) und/oder `expires_at` (Unix-Zeit). Eine 401 auf eine durchgereichte
   Anfrage löst einmal einen neuen Login aus.
 - **`check`:** für „Verbindung testen“ und `check_login`.
 
 Testszenario: `entry` (Feldwerte, künstlich), `exchanges` (erwartete Anfragen – Methode, exakte URL, Header-/JSON-/
 Formular-Teilmengen – und die Antworten darauf), `actions` (`{"check": "success"}`,
-`{"request": {…}, "expect_status": 200}` oder `"expect_result": "invalid_request"`), optional `now` (feste Zeit für
+`{"request": {…}, "expect_status": 200}` oder `"expect_result": "invalid_request"`, optional `"expect_body"` als
+Teilmenge der geschwärzten Antwort), optional `now` (feste Zeit für
 TOTP) und `secrets` (Werte, die in keiner Agenten-Ausgabe auftauchen dürfen). Der Runner scheitert bei falscher
 Reihenfolge, abweichendem Inhalt, ungenutzten Erwartungen oder sichtbaren Geheimnissen.
 
@@ -363,7 +377,7 @@ sh /opt/finksafe/register-claude.sh` ausführen.
 | Freigabe | Touch ID (Auswahl), Passkey-Fernfreigabe oder Agentenschlüssel; ≤ 60 min, kein Verlängern, Neustart sperrt; Sperre bricht ab | Unit-Tests mit kontrollierbarer Uhr; E2E: 3-s-Frist, Sperre/Ablauf während langsamer Anfrage, Neustart, Teilmengen |
 | Fernfreigabe | Passkey (ES256, Nutzerverifikation) über eine einmalige Challenge je Anfrage, Herkunft und RP-ID fest; Seite nur im Tailnet; POST nur als JSON | Unit-Tests: falsche Challenge/Herkunft/RP-ID/Typ, ohne UV, manipulierte Signatur, fremder Passkey, Zähler-Replay; E2E mit Software-Authenticator |
 | Feste Ziele | Basis-URL je Eintrag, `allow`-Muster, keine Redirects/Proxies, Login-Schritte nur zur selben Seite | Pfade außerhalb/`//`/`..`/`?`/`#`/`%2e` → `invalid_request` ohne Anfrage; Redirect nie verfolgt; Login-Schritt zu fremdem Host → abgewiesen |
-| Kein Leck | Schwärzung aller Geheimnisse und Session-Werte | Leak-Scan über MCP-Antworten, MCP-stderr, Broker-Log, Steuerantworten, Audit-Log, Mock-Logs, `ps -E`, Zwischenablage, Unified Log |
+| Kein Leck | Schwärzung jeder Antwort im Broker: bekannte Geheimnisse (auch kodiert), Zugangsdaten-Schlüssel, Zugangsdaten-Formen; nicht prüfbare Binärdaten zurückgehalten | Unit-Tests mit echten Antwortformen (DigitalOcean-Datenbank, Registry-Auth, Hetzner-Root-Passwort, OAuth, JWT, PEM, Env-Dateien); Plugin-Szenarien mit `secrets`; E2E: DB-Zugangsdaten, Registry-Auth, Zip; Leak-Scan über MCP-Antworten, MCP-stderr, Broker-Log, Steuerantworten, Audit-Log, Mock-Logs, `ps -E`, Zwischenablage, Unified Log |
 | Audit-Log | Jede Agenten- und App-Aktion, HMAC-verkettet, Schlüssel im Tresor | Einträge mit Agent, Aktion, Ergebnis; verifizierter Name nur mit Schlüssel; geänderte Zeile → `broken` |
 | Agent in der VM | Docker-Desktop-VM, internes Netz, Gateway | Kein Mac-Schlüsselbund, keine Mac-Prozesse, Mac per Name/IP nicht erreichbar, kein Internet außer Allowlist; Anfragen über das Gateway funktionieren |
 

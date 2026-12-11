@@ -94,6 +94,41 @@ final class PluginEngineTests: XCTestCase {
         """
         XCTAssertThrowsError(try PluginLoader.parse(Data(plugin.utf8), file: "bad.json"))
     }
+
+    private let bearerPlugin = """
+    {"id": "api", "name": "API", "fields": [{"key": "url", "type": "url", "required": true}, {"key": "token", "type": "secret", "required": true}],
+     "base": "{url}", "allow": ["/**"], "auth": {"headers": {"Authorization": "Bearer {token}"}}, "redact_keys": ["kiosk_pin"]}
+    """
+
+    /// Every reply passes the scrubber: JSON (also mislabelled as text), text, binary (docs/adr/0002).
+    func testRepliesAreScrubbedAndUninspectableBinaryIsWithheld() async throws {
+        let transport = Recorder([
+            HTTPResponse(status: 200, headers: ["content-type": "application/json"],
+                         body: Data(#"{"database":{"connection":{"password":"AVNS_secretDb1","host":"db"}},"kiosk_pin":"4711","echo":"TOKEN-ABC-123"}"#.utf8)),
+            HTTPResponse(status: 200, headers: ["content-type": "text/plain"], body: Data(#"{"root_password":"HzRootPw99"}"#.utf8)),
+            HTTPResponse(status: 200, headers: ["content-type": "application/zip"], body: Data([0x50, 0x4B, 0x03, 0x04, 0x70, 0x77])),
+            HTTPResponse(status: 200, headers: ["content-type": "image/png"], body: Data([0x89, 0x50, 0x4E, 0x47])),
+        ])
+        let (engine, entry) = try engine(transport, values: ["url": "https://api.example", "token": "TOKEN-ABC-123"], plugin: bearerPlugin)
+
+        let json = await engine.request(entry, RoutedRequest(method: "GET", path: "/db"))
+        XCTAssertEqual(json.value(at: "body.database.connection.host"), .string("db"))
+        XCTAssertFalse(json.text.contains("AVNS_secretDb1"))
+        XCTAssertFalse(json.text.contains("4711"), "plugin redact_keys")
+        XCTAssertFalse(json.text.contains("TOKEN-ABC-123"))
+        XCTAssertEqual(json["redacted"], .number(3))
+
+        let mislabelled = await engine.request(entry, RoutedRequest(method: "GET", path: "/reset"))
+        XCTAssertEqual(mislabelled.value(at: "body.root_password"), .string("[redacted]"))
+
+        let archive = await engine.request(entry, RoutedRequest(method: "GET", path: "/backup.zip"))
+        XCTAssertEqual(archive["body"], .null)
+        XCTAssertNil(archive["body_base64"])
+        XCTAssertNotNil(archive["withheld"])
+
+        let image = await engine.request(entry, RoutedRequest(method: "GET", path: "/logo.png"))
+        XCTAssertEqual(image["body_base64"], .string(Data([0x89, 0x50, 0x4E, 0x47]).base64EncodedString()))
+    }
 }
 
 final class Recorder: HTTPTransport, @unchecked Sendable {

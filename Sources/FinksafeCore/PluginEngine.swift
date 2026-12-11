@@ -135,7 +135,7 @@ public final class PluginEngine: @unchecked Sendable {
             }
             if !ctx.plugin.login.isEmpty { store(session, for: entry.id) }
             guard response.body.count <= Self.maxResponseBytes else { throw EngineFailure.unavailable("response too large") }
-            return reply(response, secrets: secrets(ctx, session))
+            return reply(response, secrets: secrets(ctx, session), extraKeys: ctx.plugin.redactKeys)
         } catch let failure as EngineFailure {
             return .object(["status": .string(failure.status)])
         } catch {
@@ -277,24 +277,55 @@ public final class PluginEngine: @unchecked Sendable {
         }
     }
 
-    private func reply(_ response: HTTPResponse, secrets: [String]) -> JSON {
-        let body = Self.redact(response.body, secrets: secrets)
+    /// Every body passes the scrubber (ADR 0002): JSON by structure and content, text by content. Binary bodies are
+    /// delivered only for media types that cannot carry readable credentials; everything else is withheld.
+    private func reply(_ response: HTTPResponse, secrets: [String], extraKeys: [String]) -> JSON {
         let contentType = response.headers["content-type"]
         var object: [String: JSON] = [
             "status": .string("ok"), "http_status": .number(Double(response.status)),
             "content_type": contentType.map { .string($0) } ?? .null,
         ]
+        var redactions = 0
+        let body = response.body
         if body.isEmpty {
             object["body"] = .null
-        } else if contentType?.contains("json") == true, let json = JSON(data: body) {
-            object["body"] = json
-        } else if let text = String(data: body, encoding: .utf8), contentType.map({ $0.hasPrefix("text/") || $0.contains("json") || $0.contains("xml") }) ?? true {
-            object["body"] = .string(text)
+        } else if let json = Self.parseJSON(body, contentType: contentType) {
+            let scrubbed = Scrubber.scrub(json: json, known: secrets, extraKeys: extraKeys)
+            object["body"] = scrubbed.value
+            redactions = scrubbed.count
+        } else if let text = String(data: body, encoding: .utf8), Self.isTextual(contentType) {
+            let scrubbed = Scrubber.scrub(text: text, known: secrets)
+            object["body"] = .string(scrubbed.text)
+            redactions = scrubbed.count
+        } else if Self.isOpaqueMedia(contentType) {
+            let cleaned = Self.redact(body, secrets: secrets)
+            object["body"] = .null
+            object["body_base64"] = .string(cleaned.base64EncodedString())
         } else {
             object["body"] = .null
-            object["body_base64"] = .string(body.base64EncodedString())
+            object["withheld"] = .string("Binärdaten (\(contentType ?? "ohne Typ"), \(body.count) Bytes) können Zugangsdaten enthalten und werden nicht weitergegeben.")
         }
+        if redactions > 0 { object["redacted"] = .number(Double(redactions)) }
         return .object(object)
+    }
+
+    /// JSON by content type, or any body that parses as an object/array (servers mislabel JSON as text).
+    static func parseJSON(_ body: Data, contentType: String?) -> JSON? {
+        if contentType?.contains("json") == true { return JSON(data: body) }
+        guard let first = body.first(where: { ![0x20, 0x09, 0x0A, 0x0D].contains($0) }), first == UInt8(ascii: "{") || first == UInt8(ascii: "[") else { return nil }
+        return JSON(data: body)
+    }
+
+    static func isTextual(_ contentType: String?) -> Bool {
+        guard let type = contentType?.lowercased() else { return true }
+        return type.hasPrefix("text/") || type.contains("json") || type.contains("xml") || type.contains("yaml")
+            || type.contains("javascript") || type.contains("x-www-form-urlencoded") || type.contains("csv")
+    }
+
+    /// Images, audio, video and fonts: delivered as base64. Archives, PDFs, octet streams are withheld.
+    static func isOpaqueMedia(_ contentType: String?) -> Bool {
+        guard let type = contentType?.lowercased() else { return false }
+        return (type.hasPrefix("image/") && !type.contains("svg")) || type.hasPrefix("audio/") || type.hasPrefix("video/") || type.hasPrefix("font/")
     }
 
     // MARK: helpers

@@ -22,6 +22,19 @@
       ]
     },
     {
+      "name": "Root-Passwort zurücksetzen: Aktion sichtbar, Passwort nie",
+      "entry": { "token": "FAKE-HETZNER-TOKEN-0002" },
+      "secrets": ["YItygq1v3GV4mPnQ"],
+      "exchanges": [
+        { "expect": { "method": "POST", "url": "https://api.hetzner.cloud/v1/servers/42/actions/reset_password" },
+          "respond": { "status": 201, "json": { "action": { "id": 13, "command": "reset_password", "status": "running" }, "root_password": "YItygq1v3GV4mPnQ" } } }
+      ],
+      "actions": [
+        { "request": { "method": "POST", "path": "/servers/42/actions/reset_password" }, "expect_status": 201,
+          "expect_body": { "action": { "command": "reset_password" }, "root_password": "[redacted]" } }
+      ]
+    },
+    {
       "name": "Ungültiges Token",
       "entry": { "token": "FAKE-HETZNER-BAD" },
       "exchanges": [

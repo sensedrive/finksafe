@@ -37,7 +37,7 @@ final class ScriptedTransport: HTTPTransport, @unchecked Sendable {
         }
         if let expected = expect["json"] {
             let actual = request.httpBody.flatMap { JSON(data: $0) } ?? .null
-            if !subset(expected, of: actual) { record("\(url): body \(String(decoding: actual.data(), as: UTF8.self)) does not contain \(String(decoding: expected.data(), as: UTF8.self))") }
+            if !jsonSubset(expected, of: actual) { record("\(url): body \(String(decoding: actual.data(), as: UTF8.self)) does not contain \(String(decoding: expected.data(), as: UTF8.self))") }
         }
         if case .object(let form)? = expect["form"] {
             let pairs = String(decoding: request.httpBody ?? Data(), as: UTF8.self).split(separator: "&").map { part -> (String, String) in
@@ -66,14 +66,15 @@ final class ScriptedTransport: HTTPTransport, @unchecked Sendable {
     }
 
     private func record(_ problem: String) { mutex.withLock { problems.append(problem) } }
+}
 
-    private func subset(_ expected: JSON, of actual: JSON) -> Bool {
-        switch (expected, actual) {
-        case (.object(let want), .object(let have)):
-            return want.allSatisfy { key, value in have[key].map { subset(value, of: $0) } ?? false }
-        default:
-            return expected == actual
-        }
+/// Objects: every expected key present with a matching value; everything else: equal.
+func jsonSubset(_ expected: JSON, of actual: JSON) -> Bool {
+    switch (expected, actual) {
+    case (.object(let want), .object(let have)):
+        return want.allSatisfy { key, value in have[key].map { jsonSubset(value, of: $0) } ?? false }
+    default:
+        return expected == actual
     }
 }
 
@@ -117,6 +118,9 @@ func runScenario(_ scenario: JSON, plugin: Plugin, plugins: [String: Plugin]) as
             }
             if case .string(let expected)? = action["expect_result"], reply["status"] != .string(expected) {
                 throw Failure("request \(request.method) \(request.path): expected \(expected), got \(reply.text.prefix(300))")
+            }
+            if let expected = action["expect_body"], let body = reply["body"], !jsonSubset(expected, of: body) {
+                throw Failure("request \(request.method) \(request.path): body \(body.text.prefix(400)) does not contain \(expected.text)")
             }
         } else {
             throw Failure("unknown action \(action.text)")

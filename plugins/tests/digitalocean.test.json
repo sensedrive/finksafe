@@ -14,6 +14,42 @@
         { "request": { "method": "GET", "path": "/droplets", "query": { "per_page": 20 } }, "expect_status": 200 },
         { "check": "success" }
       ]
+    },
+    {
+      "name": "Datenbank-Details: Verbindung lesbar, doadmin-Passwort nie (Vorfall 2026-12-11)",
+      "entry": { "token": "FAKE-DO-TOKEN-0002" },
+      "secrets": ["AVNS_FakeProdPw123", "AVNS_FakeAppPw456"],
+      "exchanges": [
+        { "expect": { "method": "GET", "url": "https://api.digitalocean.com/v2/databases/9cc10173" },
+          "respond": { "status": 200, "json": { "database": {
+            "id": "9cc10173", "name": "haccp-db", "engine": "pg", "status": "online",
+            "connection": { "protocol": "postgresql", "uri": "postgresql://doadmin:AVNS_FakeProdPw123@haccp-db.db.ondigitalocean.com:25060/defaultdb?sslmode=require",
+                            "database": "defaultdb", "host": "haccp-db.db.ondigitalocean.com", "port": 25060, "user": "doadmin", "password": "AVNS_FakeProdPw123", "ssl": true },
+            "private_connection": { "uri": "postgresql://doadmin:AVNS_FakeProdPw123@private-haccp-db.db.ondigitalocean.com:25060/defaultdb?sslmode=require",
+                                    "host": "private-haccp-db.db.ondigitalocean.com", "port": 25060, "user": "doadmin", "password": "AVNS_FakeProdPw123", "ssl": true },
+            "users": [ { "name": "doadmin", "role": "primary", "password": "AVNS_FakeProdPw123" }, { "name": "app", "role": "normal", "password": "AVNS_FakeAppPw456" } ]
+          } } } }
+      ],
+      "actions": [
+        { "request": { "method": "GET", "path": "/databases/9cc10173" }, "expect_status": 200,
+          "expect_body": { "database": { "status": "online", "connection": {
+            "host": "haccp-db.db.ondigitalocean.com", "port": 25060, "user": "doadmin", "password": "[redacted]",
+            "uri": "postgresql://doadmin:[redacted]@haccp-db.db.ondigitalocean.com:25060/defaultdb?sslmode=require" } } } }
+      ]
+    },
+    {
+      "name": "Registry-Zugangsdaten: auth geschwärzt (Vorfall 2026-12-11)",
+      "entry": { "token": "dop_v1_1111111111111111111111111111111111111111111111111111111111111111" },
+      "secrets": ["ZG9wX3YxXzExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTE6ZG9wX3YxXzExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTE="],
+      "exchanges": [
+        { "expect": { "method": "GET", "url": "https://api.digitalocean.com/v2/registry/docker-credentials" },
+          "respond": { "status": 200, "json": { "auths": { "registry.digitalocean.com": {
+            "auth": "ZG9wX3YxXzExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTE6ZG9wX3YxXzExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTE=" } } } } }
+      ],
+      "actions": [
+        { "request": { "method": "GET", "path": "/registry/docker-credentials" }, "expect_status": 200,
+          "expect_body": { "auths": { "registry.digitalocean.com": { "auth": "[redacted]" } } } }
+      ]
     }
   ]
 }

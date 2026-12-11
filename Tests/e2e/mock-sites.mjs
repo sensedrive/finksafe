@@ -488,7 +488,7 @@ async function startPasskey({ port, logFile, email, password }) {
   };
 }
 
-async function startBearer({ port, logFile, readWriteToken, readOnlyToken }) {
+async function startBearer({ port, logFile, readWriteToken, readOnlyToken, dbPassword = 'AVNS_mockDbPassword' }) {
   const servers = [
     { id: 42, name: 'web-01', status: 'running' },
     { id: 43, name: 'db-01', status: 'off' },
@@ -497,7 +497,7 @@ async function startBearer({ port, logFile, readWriteToken, readOnlyToken }) {
     name: 'bearer',
     port,
     logFile,
-    async handle({ req, url, rec, body, json }) {
+    async handle({ req, url, rec, body, json, text }) {
       const token = bearerOf(req);
       rec.auth = !req.headers.authorization ? 'none' : token === readWriteToken ? 'rw' : token === readOnlyToken ? 'ro' : 'bad';
       if (rec.auth === 'none' || rec.auth === 'bad') return json(401, { error: { code: 'unauthorized', message: 'unable to authenticate' } });
@@ -514,6 +514,25 @@ async function startBearer({ port, logFile, readWriteToken, readOnlyToken }) {
         return json(201, { server });
       }
       if (route === 'GET /v2/account') return json(200, { account: { email: 'e2e@finksafe.invalid', status: 'active', droplet_limit: 25 } });
+      // Like DigitalOcean: APIs hand out credentials of other systems; Finksafe must never pass them on.
+      if (route === 'GET /v1/databases/prod') {
+        const connection = (host) => ({
+          uri: `postgresql://doadmin:${dbPassword}@${host}:25060/defaultdb?sslmode=require`,
+          host, port: 25060, user: 'doadmin', password: dbPassword, database: 'defaultdb', ssl: true,
+        });
+        return json(200, { database: {
+          id: 'prod', name: 'haccp-db', status: 'online',
+          connection: connection('db.e2e.invalid'), private_connection: connection('private-db.e2e.invalid'),
+          users: [{ name: 'doadmin', role: 'primary', password: dbPassword }],
+        } });
+      }
+      if (route === 'GET /v1/registry/docker-credentials') {
+        return json(200, { auths: { 'registry.e2e.invalid': { auth: Buffer.from(`${token}:${token}`).toString('base64') } } });
+      }
+      if (route === 'GET /v1/backup') {
+        const archive = Buffer.concat([Buffer.from('PK\x03\x04'), Buffer.from(`DATABASE_URL=postgres://doadmin:${dbPassword}@db/x`)]);
+        return text(200, archive, { 'Content-Type': 'application/zip' });
+      }
       return json(404, { error: { code: 'not_found', message: 'not found' } });
     },
   });

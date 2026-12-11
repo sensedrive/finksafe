@@ -53,6 +53,8 @@ public struct Plugin: Sendable {
     public let authCookies: Bool
     public let check: PluginCheck?
     public let passkeyRegistration: [PluginStep]
+    /// Extra response keys whose values never reach the agent, on top of the built-in credential keys (ADR 0002).
+    public let redactKeys: [String]
 
     public func field(_ key: String) -> PluginField? { fields.first { $0.key == key } }
 
@@ -215,13 +217,21 @@ public enum PluginLoader {
             guard case .string(let glob) = $0, glob.hasPrefix("/") else { throw fail("allow entries must be paths starting with /") }
             return glob
         }
+        var redactKeys: [String] = []
+        if let value = root["redact_keys"] {
+            guard case .array(let items) = value else { throw fail("\"redact_keys\" must be a list of key names") }
+            redactKeys = try items.map {
+                guard case .string(let key) = $0, !Scrubber.normalize(key).isEmpty else { throw fail("\"redact_keys\" must be a list of key names") }
+                return key
+            }
+        }
 
         let plugin = Plugin(
             id: id, name: try string(root, "name") ?? id, description: try string(root, "description", required: false) ?? "",
             fields: fields, base: try string(root, "base") ?? "", allow: allow,
             sessionTTL: ttl, sessionExpiresAt: expiresAt, login: try steps("login"),
             authHeaders: try strings(auth["headers"], "auth.headers"), authQuery: try strings(auth["query"], "auth.query"),
-            authCookies: cookies, check: check, passkeyRegistration: try steps("passkey_registration")
+            authCookies: cookies, check: check, passkeyRegistration: try steps("passkey_registration"), redactKeys: redactKeys
         )
         try validateNames(plugin, fail: fail)
         return plugin

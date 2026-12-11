@@ -67,6 +67,8 @@ const S = {
   // The e2e broker's stand-in for the macOS login password (remote_admin); on its command line by design.
   adminPassword: secret('ADMIN'),
   adminWrong: secret('ADMINX'),
+  // A credential of another system that an API hands out (like DigitalOcean's doadmin password).
+  dbPassword: `AVNS_${crypto.randomBytes(12).toString('base64url')}`,
 };
 const seeds = {
   directus: base32Encode(crypto.randomBytes(20)),
@@ -419,7 +421,7 @@ try {
     directus: { port: PORTS.directus, email: emails.directus, password: S.directusPassword, totpSecret: seeds.directus },
     form: { port: PORTS.form, username: formUser, password: S.formPassword, totpSecret: seeds.form },
     passkey: { port: PORTS.passkey, email: emails.passkey, password: S.passkeyPassword },
-    bearer: { port: PORTS.bearer, readWriteToken: S.bearerRw, readOnlyToken: S.bearerRo },
+    bearer: { port: PORTS.bearer, readWriteToken: S.bearerRw, readOnlyToken: S.bearerRo, dbPassword: S.dbPassword },
   });
   ntfy = await startNtfyMock({ port: NTFY_PORT, logFile: logs.mocks });
 
@@ -609,7 +611,7 @@ try {
     brief(reply),
   );
   reply = await req(client, E.payload, 'GET', '/api/echo');
-  record('Payload: zurückgespiegelter Authorization-Header wird geschwärzt', reply.http_status === 200 && reply.body?.authorization === 'JWT [redacted]', brief(reply));
+  record('Payload: zurückgespiegelter Authorization-Header wird geschwärzt', reply.http_status === 200 && reply.body?.authorization === '[redacted]', brief(reply));
   reply = await req(client, E.payload, 'GET', '/api/redirect');
   await sleep(200);
   record('Payload: Redirect wird nicht verfolgt', reply.status === 'ok' && reply.http_status === 302 && mocks.stolenHits() === 0, brief(reply));
@@ -736,6 +738,30 @@ try {
   );
   reply = await req(client, E.bearerRo, 'GET', '/v3/servers');
   record('Bearer: Pfad außerhalb allow → invalid_request', reply.status === 'invalid_request', brief(reply));
+
+  // Credentials of other systems in API answers never reach the agent (docs/adr/0001).
+  reply = await req(client, E.bearerRo, 'GET', '/v1/databases/prod');
+  const connection = reply.body?.database?.connection;
+  record(
+    'Antwort mit DB-Zugangsdaten: Passwort, URI-Passwort und Nutzerpasswort geschwärzt, Verbindungsdaten lesbar',
+    reply.http_status === 200 && !JSON.stringify(reply).includes(S.dbPassword) && connection?.password === '[redacted]' &&
+      connection?.host === 'db.e2e.invalid' && connection?.user === 'doadmin' && connection?.port === 25060 &&
+      connection?.uri === 'postgresql://doadmin:[redacted]@db.e2e.invalid:25060/defaultdb?sslmode=require' &&
+      reply.body?.database?.users?.[0]?.password === '[redacted]' && reply.redacted >= 5,
+    `redacted=${reply.redacted}`,
+  );
+  reply = await req(client, E.bearerRo, 'GET', '/v1/registry/docker-credentials');
+  record(
+    'Registry-Zugangsdaten: auth geschwärzt',
+    reply.http_status === 200 && reply.body?.auths?.['registry.e2e.invalid']?.auth === '[redacted]' && !JSON.stringify(reply).includes(Buffer.from(`${S.bearerRo}:`).toString('base64').slice(0, 20)),
+    brief(reply),
+  );
+  reply = await req(client, E.bearerRo, 'GET', '/v1/backup');
+  record(
+    'Nicht prüfbare Binärdaten (zip) werden zurückgehalten',
+    reply.http_status === 200 && reply.body === null && reply.body_base64 === undefined && typeof reply.withheld === 'string',
+    brief(reply),
+  );
 
   // Checks: check_entry (app, no grant needed) and check_login (agent).
   reply = await broker.send({ op: 'check_entry', id: E.payload });
@@ -1516,12 +1542,17 @@ try {
   );
   const httpRequests = records.filter((r) => r.action === 'request' && /^HTTP \d{3}$/.test(r.result ?? ''));
   const badDetail = httpRequests.find(
-    (r) => !/^(GET|POST|PUT|PATCH|DELETE) \/[^\s?#]*$/.test(r.detail ?? '') || typeof r.duration_ms !== 'number' || r.duration_ms < 0,
+    (r) => !/^(GET|POST|PUT|PATCH|DELETE) \/[^\s?#]*( · (\d+ geschwärzt|Binärdaten zurückgehalten))*$/.test(r.detail ?? '') || typeof r.duration_ms !== 'number' || r.duration_ms < 0,
   );
   record(
     'Audit: Anfragen nur als Methode und Pfad (ohne Query, ohne Body), mit Dauer; Query-Aufruf als GET /api/pages',
     httpRequests.length >= 20 && !badDetail && mainRecords.filter((r) => isRequest(r, 'payload', 'GET /api/pages', 'HTTP 200')).length >= 4,
     badDetail ? `seq ${badDetail.seq}: ${badDetail.detail}` : `${httpRequests.length} Anfragen`,
+  );
+  record(
+    'Audit: Schwärzung und zurückgehaltene Binärdaten stehen im Datensatz',
+    records.some((r) => r.action === 'request' && r.detail === 'GET /v1/databases/prod · 5 geschwärzt') &&
+      records.some((r) => r.action === 'request' && r.detail === 'GET /v1/backup · Binärdaten zurückgehalten'),
   );
   const lockedRequests = new Set(mainRecords.filter((r) => r.action === 'request' && r.result === 'locked').map((r) => r.entry?.id));
   const lockedChecks = new Set(mainRecords.filter((r) => r.action === 'check_login' && r.result === 'locked').map((r) => r.entry?.id));
