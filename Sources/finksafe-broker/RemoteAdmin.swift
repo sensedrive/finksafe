@@ -149,9 +149,9 @@ func remoteAdminAction(_ action: String, _ request: JSON, actor: JSON, record: (
     func remoteSummary() -> [String: JSON] {
         guard let settings = vault.snapshot().remote else { return [:] }
         return [
-            "host": .string(settings.host), "origin": .string(settings.origin), "ntfy_server": .string(settings.ntfyServer),
-            "ntfy_topic": .string(settings.ntfyTopic), "ntfy_token_set": .bool(!(settings.ntfyToken ?? "").isEmpty),
+            "host": .string(settings.host), "origin": .string(settings.origin),
             "passkeys": .number(Double(settings.credentials.count)), "approval_port": .number(Double(profile.approvalPort)),
+            "paired_devices": .number(Double(settings.devices.count)),
         ]
     }
 
@@ -159,13 +159,10 @@ func remoteAdminAction(_ action: String, _ request: JSON, actor: JSON, record: (
     case "setup":
         let current = vault.snapshot().remote
         func field(_ key: String) -> JSON? { if case .string(let value)? = request[key], !value.isEmpty { .string(value) } else { nil } }
-        var params: [String: JSON] = [
+        let params: [String: JSON] = [
             "host": field("host") ?? current.map { .string($0.host) } ?? .string(""),
             "port": request["port"] ?? .number(Double(current?.port ?? RemoteSettings.defaultPort)),
-            "ntfy_server": field("ntfy_server") ?? .string(current?.ntfyServer ?? RemoteSettings.defaultNtfyServer),
-            "ntfy_topic": field("ntfy_topic") ?? .string(current?.ntfyTopic ?? RemoteSettings.randomTopic()),
         ]
-        if let token = request["ntfy_token"] { params["ntfy_token"] = token }   // string = set, null = clear, absent = keep
         return outcome(run("remote_save", params)) { _ in remoteSummary() }
 
     case "enroll":

@@ -195,42 +195,10 @@ func expireRequests() {
     }
 }
 
-// MARK: ntfy
-
-/// Sends a push; nil on success, else a short reason. No entry names or agent reasons leave the Mac.
-func sendPush(_ settings: RemoteSettings, title: String, message: String, link: String?) async -> String? {
-    guard let url = URL(string: settings.ntfyServer) else { return "invalid server" }
-    var body: [String: JSON] = [
-        "topic": .string(settings.ntfyTopic), "title": .string(title), "message": .string(message),
-        "tags": .array([.string("key")]), "priority": .number(4),
-    ]
-    if let link {
-        body["click"] = .string(link)
-        body["actions"] = .array([.object(["action": .string("view"), "label": .string("Prüfen"), "url": .string(link)])])
-    }
-    var request = URLRequest(url: url)
-    request.httpMethod = "POST"
-    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    if let token = settings.ntfyToken, !token.isEmpty { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
-    request.httpBody = JSON.object(body).data()
-    do {
-        let response = try await pushTransport.send(request)
-        return (200..<300).contains(response.status) ? nil : "HTTP \(response.status)"
-    } catch {
-        return "nicht erreichbar"
-    }
-}
+// MARK: push
 
 func pushRequest(_ request: ApprovalDesk.Request, settings: RemoteSettings) async {
     let count = request.entries.count
-    let message = request.isCommand
-        ? "\(agentName(request)) möchte einen Befehl ausführen."
-        : "\(agentName(request)) möchte \(count == 1 ? "1 Eintrag" : "\(count) Einträge") für \(minutes(request)) Minuten."
-    let title = request.isCommand ? "Finksafe: Befehl angefragt" : "Finksafe: Freigabe angefragt"
-    if !settings.ntfyTopic.isEmpty,
-       let problem = await sendPush(settings, title: title, message: message, link: "\(settings.origin)/r/\(request.id)") {
-        logLine("finksafe-broker", "push failed: \(problem)")
-    }
     let payload = request.isCommand
         ? APNs.commandPayload(requestID: request.id, agent: agentName(request))
         : APNs.requestPayload(requestID: request.id, agent: agentName(request), entryCount: count, minutes: minutes(request))
@@ -244,8 +212,6 @@ func remoteStatus() -> [String: JSON] {
     let remote: JSON = data.remote.map { settings in
         .object([
             "host": .string(settings.host), "port": .number(Double(settings.port)), "origin": .string(settings.origin),
-            "ntfy_server": .string(settings.ntfyServer), "ntfy_topic": .string(settings.ntfyTopic),
-            "ntfy_token_set": .bool(!(settings.ntfyToken ?? "").isEmpty),
             "approval_port": .number(Double(profile.approvalPort)),
             "credentials": .array(settings.credentials.map {
                 .object(["id": .string($0.id), "name": .string($0.name), "created": .string(iso.string(from: $0.created))])
@@ -291,17 +257,8 @@ func handleRemote(_ op: String, _ request: JSON, actor: JSON = appActor) -> JSON
         var host = (text("host") ?? "").trimmingCharacters(in: .whitespaces).lowercased()
         if host.hasSuffix(".") { host.removeLast() }
         let port: Int = if case .number(let value)? = request["port"], value.isFinite, value == value.rounded() { Int(value) } else { -1 }
-        var server = (text("ntfy_server") ?? RemoteSettings.defaultNtfyServer).trimmingCharacters(in: .whitespaces)
-        while server.hasSuffix("/") { server.removeLast() }
-        let token: String? = switch request["ntfy_token"] {
-        case .string(let value)?: value.isEmpty ? nil : value
-        case .null?: nil
-        default: current?.ntfyToken
-        }
-        var settings = RemoteSettings(
-            host: host, port: port, ntfyServer: server, ntfyTopic: (text("ntfy_topic") ?? "").trimmingCharacters(in: .whitespaces),
-            ntfyToken: token, credentials: current?.host == host ? current?.credentials ?? [] : []
-        )
+        // Other fields (e.g. from older apps) are ignored.
+        var settings = RemoteSettings(host: host, port: port, credentials: current?.host == host ? current?.credentials ?? [] : [])
         // Paired iPhones and APNs settings survive address changes (their keys are not bound to the host).
         settings.devices = current?.devices ?? []
         settings.apns = current?.apns
@@ -442,24 +399,12 @@ func pairURL(_ settings: RemoteSettings, token: String) -> String {
     return "finksafe://pair?o=\(origin)&t=\(token)"
 }
 
-/// Test message on every configured channel; nil if at least one delivered, else the first problem.
+/// Test message via Apple push to every paired iPhone; nil if at least one delivered, else the problem.
 func testPush(_ settings: RemoteSettings) async -> String? {
-    var delivered = 0
-    var problems: [String] = []
-    if !settings.ntfyTopic.isEmpty {
-        if let problem = await sendPush(settings, title: "Finksafe: Testnachricht", message: "Push-Nachrichten kommen an.", link: nil) {
-            problems.append("ntfy: \(problem)")
-        } else {
-            delivered += 1
-        }
-    }
-    if settings.apns != nil {
-        let result = await apnsSender.broadcast(APNs.testPayload(), settings: settings)
-        delivered += result.sent
-        if let problem = result.problem { problems.append("APNs: \(problem)") }
-    }
-    if delivered > 0 { return nil }
-    return problems.first ?? "kein Kanal eingerichtet"
+    guard settings.apns != nil else { return "Apple-Push nicht eingerichtet" }
+    let result = await apnsSender.broadcast(APNs.testPayload(), settings: settings)
+    if result.sent > 0 { return nil }
+    return result.problem.map { "APNs: \($0)" } ?? "kein iPhone mit Apple-Push gekoppelt"
 }
 
 /// Labels for passkeys: printable, trimmed, at most 40 characters.

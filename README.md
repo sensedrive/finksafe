@@ -206,8 +206,9 @@ den Befehl aus und gibt das Geheimnis nur an diesen einen Prozess, nach Bestäti
 
 - **Touch ID:** in der App einen Eintrag oder eine Auswahl (oder alle) für 60 Minuten freigeben. Mehrere Freigaben
   können gleichzeitig laufen; ein Eintrag ist nutzbar, solange eine ihn abdeckt.
-- **Fernfreigabe (Passkey):** Der Agent bittet mit `request_access` um bestimmte Einträge; du bekommst eine
-  ntfy-Push-Nachricht und gibst auf dem iPhone mit Face ID frei – oder am Mac in der App mit Touch ID. Siehe unten.
+- **Fernfreigabe (Passkey):** Der Agent bittet mit `request_access` um bestimmte Einträge; Finksafe meldet das per
+  Apple-Push an die Finksafe-App, und du gibst auf dem iPhone mit Face ID frei – oder am Mac in der App mit Touch ID.
+  Siehe unten.
 - **Agentenschlüssel:** unter „Agentenschlüssel“ → „Neuer Schlüssel“: Name (z. B. „Buzz“), gültig für ausgewählte
   oder alle Einträge, Touch ID. Der Schlüssel (`fsk_…`) wird **einmal** angezeigt; im Tresor liegt nur sein SHA-256-Hash.
   Beim Agenten als `FINKSAFE_AGENT_KEY` in die MCP-Konfiguration eintragen. Das MCP-Tool `unlock` gibt dann die
@@ -262,13 +263,13 @@ Für unterwegs, wenn ein Agent auf dem Mac läuft (z. B. Claude Code in einer Fe
 sequenceDiagram
   participant A as Agent (MCP)
   participant B as Broker
-  participant N as ntfy
-  participant P as iPhone
+  participant N as Apple-Push (APNs)
+  participant P as Finksafe-App (iPhone)
   A->>B: request_access(Einträge, Minuten, Grund)
-  B->>N: Push „Freigabe angefragt“ + Link
-  N->>P: Nachricht
-  P->>B: Freigabeseite im Tailnet (tailscale serve)
-  P->>B: Face ID → Passkey-Signatur über genau diese Anfrage
+  B->>N: Push „Freigabe angefragt“ (Agent, Anzahl, Dauer)
+  N->>P: Mitteilung
+  P->>B: Anfrage im Tailnet abrufen (tailscale serve)
+  P->>B: Face ID → Signatur des Freigabeschlüssels über genau diese Anfrage
   B->>A: approved (Freigabe für genau diese Einträge und Minuten)
 ```
 
@@ -277,19 +278,28 @@ Einrichten in der App unter „Fernfreigabe“:
    „Tailscale-Weiterleitung einrichten“ – das führt `tailscale serve --bg --https=47124 http://127.0.0.1:47125` aus
    (Tailnet-Port 47124 → lokaler Port 47125 des Brokers; die beiden müssen verschieden sein, weil `tailscale serve`
    auf allen Adressen lauscht). Die Freigabeseite ist damit nur im eigenen Tailnet erreichbar.
-2. **ntfy:** Server (Standard `https://ntfy.sh`), zufälliges Thema, optional Zugangstoken; in der ntfy-App auf dem
-   iPhone das Thema abonnieren, „Testnachricht senden“.
+2. **iPhone-App koppeln und Apple-Push einrichten:** siehe [iPhone-App](#iphone-app); danach „Testnachricht senden“.
 3. **Passkey:** „Passkey hinzufügen …“ (Touch ID) zeigt einen QR-Code; auf dem iPhone öffnen und mit Face ID einen
    Passkey anlegen. Der Link gilt 10 Minuten und einmal.
 
 Regeln: Eine Anfrage nennt Einträge (1–20) und Minuten (≤ 60) und gilt 5 Minuten; höchstens 3 offene Anfragen. Die
 Freigabe gilt genau für diese Einträge und Minuten. Die Push-Nachricht enthält nur Agent, Anzahl und Dauer – keine
-Eintragsnamen, keinen Grund (ntfy ist ein fremder Dienst); die Details zeigt erst die Seite im Tailnet. Der Broker
+Eintragsnamen, keinen Grund; die Details zeigt erst die App bzw. die Seite im Tailnet. Der Broker
 prüft Herkunft (`https://<mac>.ts.net:47124`), RP-ID, Nutzerverifikation (Face ID) und die Signatur über eine
 einmalige Challenge dieser Anfrage. Ablehnen geht ohne Passkey. Alles landet im Audit-Log.
 
+Die Passkey-Freigabeseite (`/r/<anfrage-id>`) bleibt, aber Finksafe verschickt keinen Link mehr dorthin. Ohne
+gekoppeltes iPhone bekommt niemand eine Nachricht: Du gibst am Mac in der App frei oder auf Linux mit
+`finksafe-cli approve` (offene Anfragen zeigt `finksafe-cli requests`).
+
 Grenzen: Der Mac muss wach sein und Finksafe laufen. Wer den Link hat, sieht Agent und Eintragsnamen, kann aber ohne
 Passkey nichts freigeben.
+
+**Update von älteren Versionen:** Thema und Token des früheren zweiten Benachrichtigungswegs verwirft Finksafe beim
+nächsten Speichern des Tresors (jede Änderung, nicht nur an der Fernfreigabe). Danach öffnet eine ältere
+Finksafe-Version einen Tresor mit Fernfreigabe nicht mehr – nicht auf eine ältere Version zurückgehen und alle
+Instanzen eines Verbunds aktualisieren
+([ADR 0011](docs/adr/0011-hinweise-nur-per-apple-push.md)).
 
 ### Fernfreigabe per Terminal einrichten
 
@@ -302,7 +312,7 @@ gesperrt. Das Passwort nur in einem eigenen Terminal eingeben, nie in einer Agen
 `/Applications/Finksafe.app/Contents/MacOS/finksafe-cli`.
 
 ```sh
-finksafe-cli remote setup        # Tailscale-Adresse, zufälliges ntfy-Thema, tailscale serve; zeigt das Thema zum Abonnieren
+finksafe-cli remote setup        # Tailscale-Adresse, tailscale serve; nennt als nächsten Schritt remote pair
 finksafe-cli remote test-push    # Testnachricht aufs iPhone
 finksafe-cli remote enroll       # Link + QR-Code: auf dem iPhone öffnen, „Passkey anlegen“ mit Face ID
 finksafe-cli remote status       # ohne Passwort: eingerichtet?, Passkeys, offene Anfragen
@@ -316,8 +326,8 @@ Agentenbefehle `run` und `toolbox` ([Befehle über Finksafe](#befehle-über-fink
 
 ### iPhone-App
 
-Die Finksafe-App fürs iPhone (`ios/`, SwiftUI, iOS 17+, per TestFlight) ersetzt ntfy und die Freigabeseite, wenn
-du willst – beides bleibt als Weg ohne App:
+Die Finksafe-App fürs iPhone (`ios/`, SwiftUI, iOS 17+, per TestFlight) bekommt Anfragen per Apple-Push und ersetzt
+die Freigabeseite, wenn du willst – die bleibt als Weg ohne App:
 - Push direkt von Apple (APNs, vom Mac gesendet), „Freigeben“ und „Ablehnen“ direkt in der Mitteilung;
 - offene Anfragen, laufende Freigaben mit Restzeit, alle Einträge, letzte Aktivität;
 - „Alles sperren“ und Einträge selbst freigeben (5–60 Minuten);

@@ -8,11 +8,10 @@ import path from 'node:path';
 import { isoBase64URL, isoCBOR } from '@simplewebauthn/server/helpers';
 import { apnsJwt, startApnsMock } from './apns-mock.mjs';
 import { base32Encode, startMockSites, totp } from './mock-sites.mjs';
-import { startNtfyMock } from './ntfy-mock.mjs';
 
 const PORTS = { payload: 47140, directus: 47141, form: 47142, passkey: 47143, bearer: 47144 };
 const pw = () => `SMOKE-${crypto.randomBytes(8).toString('hex')}`;
-const S = { payload: pw(), directus: pw(), form: pw(), passkey: pw(), rw: pw(), ro: pw(), ntfy: pw() };
+const S = { payload: pw(), directus: pw(), form: pw(), passkey: pw(), rw: pw(), ro: pw() };
 const seeds = { directus: base32Encode(crypto.randomBytes(20)), form: base32Encode(crypto.randomBytes(20)) };
 const logFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'finksafe-mocks-')), 'mocks.log');
 const mocks = await startMockSites({
@@ -23,7 +22,6 @@ const mocks = await startMockSites({
   passkey: { port: PORTS.passkey, email: 'k@e2e.invalid', password: S.passkey },
   bearer: { port: PORTS.bearer, readWriteToken: S.rw, readOnlyToken: S.ro },
 });
-const ntfy = await startNtfyMock({ port: 47145, logFile });
 // The test .p8: P-256 key pair, private key as PKCS#8 PEM like Apple's AuthKey_<id>.p8.
 const apnsKeys = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
 const p8 = apnsKeys.privateKey.export({ type: 'pkcs8', format: 'pem' });
@@ -200,28 +198,6 @@ try {
   check('bearer: ro GET /v2/account', (await call(B, 'GET', '/v2/account', { headers: { Authorization: `Bearer ${S.ro}` } })).status === 200);
   check('bearer: ro POST 403', (await call(B, 'POST', '/v1/servers', { json: { name: 'x' }, headers: { Authorization: `Bearer ${S.ro}` } })).status === 403);
 
-  // ntfy: JSON publish with token, inspection endpoint, forced failure
-  const N = 47145;
-  const publish = (json) => call(N, 'POST', '/', { json, headers: { Authorization: `Bearer ${S.ntfy}` } });
-  const sent = await publish({ topic: 'finksafe-smoke01', title: 'Finksafe: Testnachricht', message: 'Hallo' });
-  check('ntfy: Veröffentlichung 200 wie ntfy (event message, topic)', sent.status === 200 && sent.body.event === 'message' && sent.body.topic === 'finksafe-smoke01');
-  check('ntfy: ohne topic 400', (await call(N, 'POST', '/', { json: { message: 'x' } })).status === 400);
-  ntfy.failWith(403);
-  check('ntfy: failWith(403)', (await publish({ topic: 'finksafe-smoke01', message: 'x' })).status === 403);
-  ntfy.failWith(0);
-  const inspected = await call(N, 'GET', '/_e2e/pushes');
-  check(
-    'ntfy: Prüfendpunkt liefert Body, Authorization und Status je Push',
-    inspected.status === 200 &&
-      inspected.body.length === 3 &&
-      inspected.body[0].body.title === 'Finksafe: Testnachricht' &&
-      inspected.body[0].authorization === `Bearer ${S.ntfy}` &&
-      inspected.body[0].content_type === 'application/json' &&
-      inspected.body.map((push) => push.status).join() === '200,400,403',
-  );
-  check('ntfy: Prüfendpunkt leeren', (await call(N, 'DELETE', '/_e2e/pushes')).status === 200 && ntfy.pushes.length === 0);
-  check('ntfy: andere Pfade 404', (await call(N, 'GET', '/finksafe-smoke01/json')).status === 404);
-
   // APNs: provider token verified against the test .p8, headers and payload recorded, gone tokens 410
   const A = 47146;
   const deviceToken = crypto.randomBytes(32).toString('hex');
@@ -288,7 +264,7 @@ try {
 } catch (error) {
   check('Ablauf ohne Ausnahme', false, error.stack);
 } finally {
-  await Promise.all([mocks.close(), ntfy.close(), apns.close()]);
+  await Promise.all([mocks.close(), apns.close()]);
 }
 console.log(failures ? `${failures} Fehler` : 'Alle Mocks ok');
 process.exit(failures ? 1 : 0);

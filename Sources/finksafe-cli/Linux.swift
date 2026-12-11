@@ -34,15 +34,14 @@ Geheimnisse nie als Argument: verdeckte Eingabe oder --stdin (eine Zeile je Gehe
   finksafe-cli notaus trigger [--yes]        Not-Aus für alle Instanzen: sperrt alles, bis ihn ein Mensch aufhebt
   finksafe-cli notaus lift [--yes]           Not-Aus für alle Instanzen aufheben (danach gesperrt wie nach einem Neustart)
 
-  finksafe-cli remote status | setup [--host <rechner>.ts.net] [--port 47124] [--ntfy-server URL] [--ntfy-topic THEMA]
-                                     [--ntfy-token | --clear-ntfy-token] [--no-serve]
+  finksafe-cli remote status | setup [--host <rechner>.ts.net] [--port 47124] [--no-serve]
   finksafe-cli remote enroll | pair | test-push | disable
   finksafe-cli remote apns --team-id T --key-id K --key-file AuthKey_K.p8 [--topic de.finksmart.finksafe.ios]
   finksafe-cli remote delete-passkey <id> | delete-device <id>
 
   finksafe-cli sync status | create <ordner> [--name N] | join <ordner> [--name N] | approve <id> | remove <id> | now | leave
 
-  --stdin                  Geheimnisse (und ntfy-Token) zeilenweise von stdin statt verdeckt vom Terminal
+  --stdin                  Geheimnisse zeilenweise von stdin statt verdeckt vom Terminal
   FINKSAFE_ADMIN_SOCKET    Admin-Socket des Brokers (Standard /run/finksafe/admin.sock)
   FINKSAFE_BROKER          Anfrageport für run/toolbox (Standard 127.0.0.1:47123)
   FINKSAFE_AGENT_KEY       Agentenschlüssel (run/toolbox): Name im Protokoll bestätigt; gibt Einträge für gemerkte Befehle frei

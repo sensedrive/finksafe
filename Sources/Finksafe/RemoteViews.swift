@@ -228,16 +228,13 @@ struct OneTimeLinkSheet: View {
     }
 }
 
-/// Detail column: Tailscale address, forwarding, iPhone app with APNs, ntfy (optional) and test push. Saving needs Touch ID.
+/// Detail column: Tailscale address, forwarding, iPhone app with APNs and test push. Saving needs Touch ID.
 struct RemoteSetupView: View {
     @EnvironmentObject private var model: AppModel
     @State private var draft = Draft(nil)
     @State private var baseline = Draft(nil)
-    @State private var token = ""
-    @State private var clearToken = false
     @State private var prepared = false
     @State private var saving = false
-    @State private var testing = false
     @State private var confirmHostChange = false
     @State private var confirmDisable = false
     @State private var detecting = false
@@ -248,14 +245,10 @@ struct RemoteSetupView: View {
     private struct Draft: Equatable {
         var host: String
         var port: String
-        var server: String
-        var topic: String
 
         init(_ remote: RemoteStatus?) {
             host = remote?.host ?? ""
             port = String(remote?.port ?? 47124)
-            server = remote?.ntfyServer ?? "https://ntfy.sh"
-            topic = remote?.ntfyTopic ?? randomTopic()
         }
     }
 
@@ -272,12 +265,18 @@ struct RemoteSetupView: View {
                 Section {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Fernfreigabe").font(.title2.weight(.semibold))
-                        Text("Bittet ein Agent über „request_access“ um Zugriff, meldet Finksafe das ans iPhone: per Apple-Push an die Finksafe-App, dort gibst du mit Face ID frei – oder per ntfy mit einem Link zur Freigabeseite in deinem Tailnet, dort mit dem Passkey. Freigegeben werden genau die angefragten Einträge für die angefragte Zeit – höchstens 60 Minuten.")
+                        Text("Bittet ein Agent über „request_access“ um Zugriff, meldet Finksafe das per Apple-Push an die Finksafe-App auf dem iPhone; dort gibst du mit Face ID frei, oder hier am Mac mit Touch ID. Freigegeben werden genau die angefragten Einträge für die angefragte Zeit – höchstens 60 Minuten.")
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                         Label(stateText, systemImage: stateSymbol)
                             .font(.callout)
                             .foregroundStyle(isReady ? Color.green : Color.secondary)
+                        if let remote, remote.devices.isEmpty {
+                            Text("Ohne gekoppelte iPhone-App erscheinen Anfragen nur hier in der App.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                     if let remote {
                         LabeledContent("Freigabeseite") {
@@ -343,68 +342,6 @@ struct RemoteSetupView: View {
                 if let remote {
                     IPhoneAppSections(remote: remote)
                 }
-
-                Section {
-                    TextField("ntfy-Server", text: $draft.server, prompt: Text("https://ntfy.sh"))
-                    HStack {
-                        TextField("Thema", text: $draft.topic, prompt: Text("leer = ntfy aus"))
-                        if draft.topic.trimmingCharacters(in: .whitespaces).isEmpty {
-                            Text("ntfy aus").font(.caption).foregroundStyle(.secondary)
-                            Button("Einschalten") { draft.topic = randomTopic() }
-                                .controlSize(.small)
-                        } else {
-                            Button("Neu erzeugen") { draft.topic = randomTopic() }
-                                .controlSize(.small)
-                            Button("Ausschalten") { draft.topic = "" }
-                                .controlSize(.small)
-                        }
-                    }
-                    SecureField("Zugangstoken (optional)", text: tokenBinding, prompt: Text(tokenPrompt))
-                    if remote?.ntfyTokenSet == true {
-                        HStack {
-                            if clearToken {
-                                Text("wird beim Sichern entfernt").font(.caption).foregroundStyle(.orange)
-                                Button("Rückgängig") { clearToken = false }.controlSize(.small)
-                            } else {
-                                Button("Token entfernen", role: .destructive) {
-                                    clearToken = true
-                                    token = ""
-                                }
-                                .controlSize(.small)
-                            }
-                            Spacer()
-                        }
-                    }
-                } header: {
-                    Text("Benachrichtigung (ntfy, optional)")
-                } footer: {
-                    Text("Leeres Thema = ntfy aus. Das Thema wirkt wie ein Passwort: Wer es kennt, liest die Hinweise mit. Die Nachricht nennt nur den Agenten und die Anzahl der Einträge, keine Namen und keine Begründung.")
-                }
-
-                if let remote, !remote.ntfyTopic.isEmpty {
-                    Section("iPhone abonnieren") {
-                        HStack(alignment: .top, spacing: 16) {
-                            QRCodeView(text: remote.subscribeURL, size: 140)
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text("In der ntfy-App auf dem iPhone „+“ tippen und dieses Thema abonnieren\(remote.ntfyServer.hasPrefix("https://ntfy.sh") ? "" : " (mit „Anderen Server verwenden“)") – oder den Code mit der Kamera scannen:")
-                                    .fixedSize(horizontal: false, vertical: true)
-                                Text(remote.subscribeURL)
-                                    .font(.callout.monospaced())
-                                    .textSelection(.enabled)
-                                HStack {
-                                    Button("Testnachricht senden") { Task { await testPush() } }
-                                        .disabled(testing || !model.brokerRunning)
-                                    if testing { ProgressView().controlSize(.small) }
-                                }
-                                if dirty {
-                                    Text("Verwendet die gesicherten Einstellungen.")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                    }
-                }
             }
             .formStyle(.grouped)
 
@@ -461,7 +398,7 @@ struct RemoteSetupView: View {
 
     private var stateSymbol: String { isReady ? "checkmark.circle.fill" : "circle.dashed" }
 
-    private var dirty: Bool { draft != baseline || !token.isEmpty || clearToken }
+    private var dirty: Bool { draft != baseline }
 
     private var host: String {
         var host = draft.host.trimmingCharacters(in: .whitespaces).lowercased()
@@ -471,29 +408,12 @@ struct RemoteSetupView: View {
 
     private var port: Int? { Int(draft.port.trimmingCharacters(in: .whitespaces)) }
 
-    /// An empty ntfy topic is allowed: ntfy off.
-    private var complete: Bool {
-        !host.isEmpty && port != nil && !draft.server.trimmingCharacters(in: .whitespaces).isEmpty
-    }
-
-    private var tokenPrompt: String {
-        if clearToken { return "wird entfernt" }
-        return remote?.ntfyTokenSet == true ? "unverändert" : "nur für geschützte Themen"
-    }
-
-    private var tokenBinding: Binding<String> {
-        Binding(get: { token }, set: { value in
-            token = value
-            if !value.isEmpty { clearToken = false }
-        })
-    }
+    private var complete: Bool { !host.isEmpty && port != nil }
 
     private func load(_ remote: RemoteStatus?) {
         let next = Draft(remote)
         draft = next
         baseline = next
-        token = ""
-        clearToken = false
     }
 
     private func save() async {
@@ -508,18 +428,8 @@ struct RemoteSetupView: View {
         guard let port else { return }
         saving = true
         defer { saving = false }
-        let change: AppModel.TokenChange = !token.isEmpty ? .set(token) : clearToken ? .clear : .keep
-        let saved = await model.saveRemote(host: host, port: port,
-                                           ntfyServer: draft.server.trimmingCharacters(in: .whitespaces),
-                                           ntfyTopic: draft.topic.trimmingCharacters(in: .whitespaces),
-                                           ntfyToken: change)
+        let saved = await model.saveRemote(host: host, port: port)
         if saved { load(model.status.remote) }
-    }
-
-    private func testPush() async {
-        testing = true
-        defer { testing = false }
-        await model.testPush()
     }
 
     private func detectHost() async {
@@ -745,15 +655,4 @@ enum Tailscale {
         }
         return .success(name)
     }
-}
-
-/// "finksafe-" + 22 base64url characters (16 random bytes), like the broker's `RemoteSettings.randomTopic()`.
-func randomTopic() -> String {
-    var generator = SystemRandomNumberGenerator()
-    let bytes = (0..<16).map { _ in UInt8.random(in: .min ... .max, using: &generator) }
-    let base64 = Data(bytes).base64EncodedString()
-        .replacingOccurrences(of: "+", with: "-")
-        .replacingOccurrences(of: "/", with: "_")
-        .replacingOccurrences(of: "=", with: "")
-    return "finksafe-" + base64
 }

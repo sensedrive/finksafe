@@ -258,14 +258,11 @@ struct RemoteCredential: Identifiable, Hashable {
     }
 }
 
-/// `remote` object of the status. The ntfy token itself never leaves the broker.
+/// `remote` object of the status.
 struct RemoteStatus: Hashable {
     let host: String
     let port: Int
     let origin: String
-    let ntfyServer: String
-    let ntfyTopic: String
-    let ntfyTokenSet: Bool
     let approvalPort: Int
     let credentials: [RemoteCredential]
     /// Apple push settings without the key; nil = not configured.
@@ -278,18 +275,10 @@ struct RemoteStatus: Hashable {
         self.host = host
         port = intValue(dict["port"]) ?? 443
         origin = dict["origin"] as? String ?? "https://\(host)"
-        ntfyServer = dict["ntfy_server"] as? String ?? ""
-        ntfyTopic = dict["ntfy_topic"] as? String ?? ""
-        ntfyTokenSet = dict["ntfy_token_set"] as? Bool ?? false
         approvalPort = intValue(dict["approval_port"]) ?? 47125
         credentials = (dict["credentials"] as? [[String: Any]] ?? []).compactMap(RemoteCredential.init)
         apns = (dict["apns"] as? [String: Any]).map(APNsStatus.init)
         devices = (dict["devices"] as? [[String: Any]] ?? []).compactMap(PairedDevice.init)
-    }
-
-    /// Address to subscribe to in the ntfy app.
-    var subscribeURL: String {
-        (ntfyServer.hasSuffix("/") ? String(ntfyServer.dropLast()) : ntfyServer) + "/" + ntfyTopic
     }
 }
 
@@ -600,13 +589,11 @@ func brokerMessage(_ code: String) -> String {
     case "invalid_name": return "Name ungültig."
     case "invalid_host": return "Tailscale-Adresse ungültig – erwartet wird ein Name wie „mac.tailnet.ts.net“."
     case "invalid_port": return "Port ungültig – erlaubt sind 1 bis 65535."
-    case "invalid_ntfy_topic": return "ntfy-Thema ungültig – 8 bis 64 Zeichen aus Buchstaben, Ziffern, „-“ und „_“, oder leer für „ntfy aus“."
     case "invalid_team_id": return "Team-ID ungültig – 10 Zeichen aus Großbuchstaben und Ziffern."
     case "invalid_key_id": return "Schlüssel-ID ungültig – 10 Zeichen aus Großbuchstaben und Ziffern."
     case "invalid_apns_key": return "APNs-Schlüssel ungültig – erwartet wird die .p8-Datei von Apple (EC P-256)."
     case "invalid_topic": return "Topic ungültig – erwartet wird die Bundle-ID der App, z. B. „de.finksmart.finksafe.ios“."
     case "unknown_device": return "iPhone nicht gefunden – die Kopplung besteht nicht mehr."
-    case "invalid_ntfy_server": return "ntfy-Server ungültig – erwartet wird eine https://-Adresse."
     case "not_pending": return "Die Anfrage ist nicht mehr offen – schon entschieden oder abgelaufen."
     case "push_failed": return "Testnachricht fehlgeschlagen."
     case "unknown_credential": return "Passkey nicht gefunden."

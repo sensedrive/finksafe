@@ -3,7 +3,7 @@ import SwiftUI
 import SystemConfiguration
 
 /// What syncs and what not; shown in every state of the detail column.
-private let syncScopeText = "Synchronisiert werden die Einträge samt Zugangsdaten, die Agentenschlüssel und die Einstellungen der iPhone-App (gekoppelte iPhones, Apple-Push, ntfy) – Ende-zu-Ende verschlüsselt, der Sync-Dienst sieht nur Chiffrat. Freigaben und Protokoll bleiben pro Rechner, ebenso Adresse und Passkeys der Fernfreigabe."
+private let syncScopeText = "Synchronisiert werden die Einträge samt Zugangsdaten, die Agentenschlüssel und die Einstellungen der iPhone-App (gekoppelte iPhones, Apple-Push) – Ende-zu-Ende verschlüsselt, der Sync-Dienst sieht nur Chiffrat. Freigaben und Protokoll bleiben pro Rechner, ebenso Adresse und Passkeys der Fernfreigabe."
 
 /// Content column: join requests (approve after comparing the code, or reject) and the members of the sync group.
 struct SyncDeviceListView: View {

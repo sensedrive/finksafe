@@ -1,6 +1,6 @@
 // End-to-end check of Finksafe v2: the real broker binary, the real MCP server through the official
 // MCP SDK client, and local mock sites (Payload, Directus, form login with CSRF+TOTP, passkey site,
-// bearer API, ntfy, APNs). Plays the app's role over the broker's private control pipe, the iPhone's role
+// bearer API, APNs). Plays the app's role over the broker's private control pipe, the iPhone's role
 // on the approval page (Fernfreigabe) with a software passkey and as the paired iPhone app with two software P-256
 // keys, and the terminal user's role with the real finksafe-cli (Fernfreigabe per Terminal); Touch ID and Face ID
 // themselves are the only pieces not exercised here (manual test, see README).
@@ -18,7 +18,6 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { base32Encode, startMockSites, totpMatches } from './mock-sites.mjs';
 import { startApnsMock } from './apns-mock.mjs';
-import { startNtfyMock } from './ntfy-mock.mjs';
 import { decodeTerminalQR } from './terminal-qr.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '../..');
@@ -32,8 +31,6 @@ const TOOLBOX_DIR = path.join(ROOT, 'Tests/e2e/toolbox');
 const TOOL_BIN = path.join(ROOT, 'Tests/e2e/bin');
 const BROKER_PORT = 47133;
 const PORTS = { payload: 47140, directus: 47141, form: 47142, passkey: 47143, bearer: 47144 };
-const NTFY_PORT = 47145;
-const NTFY_TOPIC = 'finksafe-e2etopic01';
 const APNS_PORT = 47146;
 // The e2e broker's approval server (HTTP on 127.0.0.1); the page's WebAuthn origin as tailscale serve would expose it.
 const APPROVAL_PORT = 47134;
@@ -69,8 +66,6 @@ const S = {
   passkeyPassword: secret('PASSKEY'),
   bearerRw: secret('BEARERRW'),
   bearerRo: secret('BEARERRO'),
-  ntfyToken: secret('NTFY'),
-  cliNtfyToken: secret('NTFYCLI'),
   // The e2e broker's stand-in for the macOS login password (remote_admin); on its command line by design.
   adminPassword: secret('ADMIN'),
   adminWrong: secret('ADMINX'),
@@ -251,7 +246,7 @@ async function claudeSession() {
 /**
  * Runs the real finksafe-cli against the e2e broker; `input` goes to stdin (for --password-stdin). Detached = its own
  * session without a controlling terminal, so a password prompt can never reach the terminal running this test.
- * Async on purpose: the ntfy mock lives in this process and must answer test pushes meanwhile.
+ * Async on purpose: the mocks live in this process and must answer meanwhile.
  */
 function cli(args, input = '', extraEnv = {}) {
   return new Promise((resolve) => {
@@ -281,7 +276,6 @@ const cliBrief = (run) => `Exit ${run.code}${run.stderr.trim() ? `: ${run.stderr
 const broker = new Broker();
 const clients = [];
 let mocks;
-let ntfy;
 let apns;
 
 async function connectMcp(extraEnv = {}, clientName = 'finksafe-e2e') {
@@ -329,16 +323,6 @@ async function approval(method, pathName, { json, body, contentType, headers = {
     return { status: res.status, type: res.headers.get('content-type') ?? '', text, json: parsed };
   } catch (error) {
     return { status: 0, type: '', text: String(error.cause?.code ?? error.message), json: null };
-  }
-}
-
-/** Pushes the ntfy mock received (inspection endpoint); waits up to 5 s for at least `atLeast`. */
-async function ntfyPushes(atLeast = 0) {
-  const deadline = Date.now() + 5000;
-  for (;;) {
-    const list = await (await fetch(`http://127.0.0.1:${NTFY_PORT}/_e2e/pushes`)).json();
-    if (list.length >= atLeast || Date.now() > deadline) return list;
-    await sleep(100);
   }
 }
 
@@ -516,7 +500,6 @@ try {
     passkey: { port: PORTS.passkey, email: emails.passkey, password: S.passkeyPassword },
     bearer: { port: PORTS.bearer, readWriteToken: S.bearerRw, readOnlyToken: S.bearerRo, dbPassword: S.dbPassword },
   });
-  ntfy = await startNtfyMock({ port: NTFY_PORT, logFile: logs.mocks });
   apns = await startApnsMock({ port: APNS_PORT, logFile: logs.mocks, publicKey: apnsKeys.publicKey });
 
   const ready = await broker.start();
@@ -968,10 +951,23 @@ try {
   const attributes = spawnSync('security', ['find-generic-password', '-s', VAULT_SERVICE, '-a', vaultAccount], { encoding: 'utf8' });
   record('Tresor liegt im Anmelde-Schlüsselbund (nur Attribute gelesen)', attributes.status === 0 && attributes.stdout.includes('login.keychain'));
 
-  // Fernfreigabe: the agent asks via MCP, ntfy gets a push, the "iPhone" (software passkey) approves on the
-  // broker's approval page; the app approves or denies over the control pipe (after Touch ID).
+  // Fernfreigabe: the agent asks via MCP; without a paired iPhone app nobody gets a push (ADR 0011). The "iPhone"
+  // (software passkey) approves on the broker's approval page; the app approves or denies over the control pipe
+  // (after Touch ID).
   const access = (args) => tool(client, 'request_access', args);
-  const remote = { host: 'localhost', port: APPROVAL_PORT, ntfy_server: `http://127.0.0.1:${NTFY_PORT}`, ntfy_topic: NTFY_TOPIC };
+  const remote = { host: 'localhost', port: APPROVAL_PORT };
+  // The remote object of the status: exactly these fields, nothing for other notification services.
+  const REMOTE_KEYS = ['apns', 'approval_port', 'credentials', 'devices', 'host', 'origin', 'port'].join();
+  const remoteKeys = (value) => Object.keys(value ?? {}).sort().join();
+  /** Id of the request that appears in the status after `before`; waits up to 5 s. */
+  async function newPending(before) {
+    const deadline = Date.now() + 5000;
+    for (;;) {
+      const id = (await pendingIds()).find((pending) => !before.includes(pending));
+      if (id || Date.now() > deadline) return id;
+      await sleep(100);
+    }
+  }
   const pendingIds = async () => ((await broker.send({ op: 'status' }))?.pending_requests ?? []).map((pending) => pending.id);
   const stillPending = async (id) => (await pendingIds()).includes(id);
   /** POST <base>/options → the inner publicKey options; the challenge goes into the leak scan. */
@@ -1006,49 +1002,36 @@ try {
   const invalidSettings = [
     ['invalid_host', { host: 'Kein Host!' }],
     ['invalid_port', { port: 0 }],
-    ['invalid_ntfy_server', { ntfy_server: 'http://ntfy.example' }],
-    ['invalid_ntfy_topic', { ntfy_topic: 'kurz' }],
   ];
   const invalidSaves = [];
-  for (const [, change] of invalidSettings) invalidSaves.push((await broker.send({ op: 'remote_save', ...remote, ntfy_token: S.ntfyToken, ...change }))?.error);
+  for (const [, change] of invalidSettings) invalidSaves.push((await broker.send({ op: 'remote_save', ...remote, ...change }))?.error);
   record(
-    'remote_save: ungültiger Host, Port, ntfy-Server (http nur lokal) und Thema abgelehnt',
+    'remote_save: ungültiger Host und Port abgelehnt',
     invalidSaves.join() === invalidSettings.map(([code]) => code).join(),
     invalidSaves.join(','),
   );
-  status = await broker.send({ op: 'remote_save', ...remote, ntfy_token: S.ntfyToken });
+  // Unknown fields (e.g. from an older app) are ignored.
+  status = await broker.send({ op: 'remote_save', ...remote, server: 'https://push.example', topic: 'alt-12345678', token: 'alt' });
   record(
-    'remote_save: Host, Port, Origin, ntfy im Status, Token nur als gesetzt, Freigabeport 47134',
+    'remote_save: Host, Port, Origin, Freigabeport 47134 im Status; nur Felder der Fernfreigabe, übrige Angaben überlesen',
     status?.ok === true &&
       status.remote?.host === 'localhost' &&
       status.remote.port === APPROVAL_PORT &&
       status.remote.origin === APPROVAL_ORIGIN &&
-      status.remote.ntfy_server === remote.ntfy_server &&
-      status.remote.ntfy_topic === NTFY_TOPIC &&
-      status.remote.ntfy_token_set === true &&
       status.remote.approval_port === APPROVAL_PORT &&
       status.remote.credentials?.length === 0 &&
-      !('ntfy_token' in status.remote),
-    outcome(status),
+      remoteKeys(status.remote) === REMOTE_KEYS,
+    `${outcome(status)}, Felder ${remoteKeys(status?.remote)}`,
   );
   reply = await access({ entries: [E.bearerRw], minutes: 5, wait_seconds: 0 });
   record('request_access ohne registrierten Passkey: not_configured', reply.status === 'not_configured', brief(reply));
 
-  ntfy.failWith(403);
+  let pushCount = (await apnsPushes()).length;
   reply = await broker.send({ op: 'remote_test_push' });
-  ntfy.failWith(0);
-  record('Testnachricht: ntfy lehnt ab → push_failed mit HTTP 403', reply?.ok === false && reply.error === 'push_failed' && reply.detail === 'ntfy: HTTP 403', outcome(reply));
-  reply = await broker.send({ op: 'remote_test_push' });
-  let pushes = await ntfyPushes(2);
   record(
-    'Testnachricht: an das Thema gesendet, mit Bearer-Token',
-    reply?.ok === true &&
-      reply.push === 'sent' &&
-      pushes.at(-1)?.status === 200 &&
-      pushes.at(-1).body?.topic === NTFY_TOPIC &&
-      pushes.at(-1).body.title === 'Finksafe: Testnachricht' &&
-      pushes.at(-1).authorization === `Bearer ${S.ntfyToken}`,
-    `${outcome(reply)}, ${pushes.length} Pushes`,
+    'Testnachricht ohne Apple-Push: push_failed „Apple-Push nicht eingerichtet“, kein Push',
+    reply?.ok === false && reply.error === 'push_failed' && reply.detail === 'Apple-Push nicht eingerichtet' && (await apnsPushes()).length === pushCount,
+    outcome(reply),
   );
 
   // Enrollment of the "iPhone".
@@ -1085,9 +1068,9 @@ try {
   reply = await finishEnrollment(enrollment.token, phone.create(creation), 'iPhone');
   record('Einrichtungslink gilt nur einmal', reply?.status === 'error' && reply.error === 'not_found', outcome(reply));
 
-  // Agent asks; the push links to the approval page and names no entries.
+  // Agent asks; without a paired iPhone app there is no push, the request waits in the app and on the page.
   const reasonMarker = `Grund-${crypto.randomBytes(6).toString('hex')}`;
-  let pushCount = (await ntfyPushes()).length;
+  pushCount = (await apnsPushes()).length;
   reply = await access({ entries: ['Bearer E2E RW', E.payload], minutes: 5, reason: `Server prüfen ${reasonMarker}`, wait_seconds: 0 });
   const r1 = reply.request_id;
   record(
@@ -1101,24 +1084,8 @@ try {
       reply.expires_in <= 300,
     `${brief(reply)}, expires_in ${reply.expires_in}`,
   );
-  pushes = await ntfyPushes(pushCount + 1);
-  const push = pushes.length > pushCount ? pushes.at(-1) : null;
-  const pushText = JSON.stringify(push?.body ?? null);
-  record(
-    'Push: Thema, Titel, Agent, Link und Aktion auf /r/<id>, Bearer-Token',
-    push?.body?.topic === NTFY_TOPIC &&
-      push.body.title === 'Finksafe: Freigabe angefragt' &&
-      String(push.body.message).includes('E2E-Hauptagent') &&
-      push.body.click === `${APPROVAL_ORIGIN}/r/${r1}` &&
-      push.body.actions?.[0]?.action === 'view' &&
-      push.body.actions[0].url === push.body.click &&
-      push.authorization === `Bearer ${S.ntfyToken}`,
-    pushText.slice(0, 300),
-  );
-  record(
-    'Push ohne Eintragsnamen, Eintrags-IDs und Grund',
-    push !== null && ['Bearer E2E RW', 'Payload E2E', E.bearerRw, E.payload, reasonMarker].every((value) => !pushText.includes(value)),
-  );
+  await sleep(300);
+  record('Ohne gekoppelte iPhone-App: kein Push', (await apnsPushes()).length === pushCount);
   status = await broker.send({ op: 'status' });
   const open = status?.pending_requests?.find((pending) => pending.id === r1);
   record(
@@ -1229,7 +1196,7 @@ try {
   );
   reply = await access({ request_id: r1, wait_seconds: 0 });
   record('request_access mit request_id nach der Freigabe: approved', reply.status === 'approved' && reply.request_id === r1, brief(reply));
-  pushCount = (await ntfyPushes()).length;
+  pushCount = (await apnsPushes()).length;
   reply = await access({ entries: [E.bearerRw], minutes: 5, reason: 'Noch einmal', wait_seconds: 0 });
   await sleep(300);
   record(
@@ -1239,7 +1206,7 @@ try {
       reply.entries?.join() === 'Bearer E2E RW' &&
       reply.remaining > 0 &&
       reply.remaining <= 300 &&
-      (await ntfyPushes()).length === pushCount &&
+      (await apnsPushes()).length === pushCount &&
       (await pendingIds()).length === 0,
     brief(reply),
   );
@@ -1258,10 +1225,9 @@ try {
   );
 
   // Denial on the page while the agent waits; a repeated sign counter is refused first.
-  pushCount = (await ntfyPushes()).length;
+  const beforeDenial = await pendingIds();
   const deniedCall = access({ entries: [E.directus], minutes: 10, reason: 'Artikel lesen', wait_seconds: 30 });
-  pushes = await ntfyPushes(pushCount + 1);
-  const r2 = pushes.length > pushCount ? String(pushes.at(-1).body?.click ?? '').split('/r/')[1] : undefined;
+  const r2 = await newPending(beforeDenial);
   publicKey = await optionsAt(`/r/${r2}`);
   reply = await approve(r2, phone.get(publicKey, { counter: acceptedCounter }));
   record('Signaturzähler nicht erhöht: replayed_counter, bleibt offen', reply?.error === 'replayed_counter' && (await stillPending(r2)), outcome(reply));
@@ -1309,8 +1275,8 @@ try {
   record('remote_credential_rename: neuer Name', status?.remote?.credentials?.[0]?.name === 'Mein iPhone', outcome(status));
   status = await broker.send({ op: 'remote_save', ...remote });
   record(
-    'remote_save ohne ntfy_token und mit gleichem Host: Token und Passkey bleiben',
-    status?.ok === true && status.remote?.ntfy_token_set === true && status.remote.credentials?.length === 1,
+    'remote_save mit gleichem Host: Passkey bleibt',
+    status?.ok === true && status.remote?.credentials?.length === 1,
     outcome(status),
   );
   status = await broker.send({ op: 'remote_credential_delete', id: phone.id });
@@ -1321,14 +1287,13 @@ try {
     `${outcome(status)}, ${brief(reply)}`,
   );
   reply = await enrollDevice(softAuthenticator('localhost'), 'iPad');
-  status = await broker.send({ op: 'remote_save', ...remote, host: 'mac.example.ts.net', ntfy_token: null });
+  status = await broker.send({ op: 'remote_save', ...remote, host: 'mac.example.ts.net' });
   record(
-    'Neuer Host: Passkeys verworfen (an die rpID gebunden), ntfy_token null löscht das Token',
+    'Neuer Host: Passkeys verworfen (an die rpID gebunden)',
     reply?.status === 'enrolled' &&
       status?.remote?.host === 'mac.example.ts.net' &&
       status.remote.origin === `https://mac.example.ts.net:${APPROVAL_PORT}` &&
-      status.remote.credentials?.length === 0 &&
-      status.remote.ntfy_token_set === false,
+      status.remote.credentials?.length === 0,
     `${outcome(reply)}, ${outcome(status)}`,
   );
   status = await broker.send({ op: 'remote_disable' });
@@ -1338,31 +1303,28 @@ try {
 
   // Fernfreigabe per Terminal: the real finksafe-cli over the request channel (op remote_admin). Every change needs the
   // login password (here the e2e broker's --admin-password); three wrong ones block the path until the broker restarts.
-  const CLI_TOPIC = 'finksafe-clitopic01';
-  const cliSetup = ['remote', 'setup', '--host', 'localhost', '--port', String(APPROVAL_PORT), '--ntfy-server', remote.ntfy_server, '--ntfy-topic', CLI_TOPIC, '--no-serve'];
+  const cliSetup = ['remote', 'setup', '--host', 'localhost', '--port', String(APPROVAL_PORT), '--no-serve'];
   const password = `${S.adminPassword}\n`;
   let term = await cli(['remote', 'status']);
   record('finksafe-cli remote status ohne Einrichtung: „nicht eingerichtet“, Exit 0, ohne Passwort', term.code === 0 && term.stdout.includes('nicht eingerichtet'), cliBrief(term));
   term = await cli(['--password-stdin', ...cliSetup], password);
   status = await broker.send({ op: 'status' });
   record(
-    'finksafe-cli remote setup: Exit 0, Freigabeseite und Thema ausgegeben; Status: eingerichtet, ohne Token und Passkey',
+    'finksafe-cli remote setup: Exit 0, Freigabeseite, nächster Schritt „finksafe-cli remote pair“; Status: eingerichtet, ohne Passkey',
     term.code === 0 &&
       term.stdout.includes(`Freigabeseite: ${APPROVAL_ORIGIN}`) &&
-      term.stdout.includes(`Thema: ${CLI_TOPIC}`) &&
+      term.stdout.includes('finksafe-cli remote pair') &&
+      !term.stdout.includes('Thema') &&
       status?.remote?.host === 'localhost' &&
       status.remote.origin === APPROVAL_ORIGIN &&
-      status.remote.ntfy_server === remote.ntfy_server &&
-      status.remote.ntfy_topic === CLI_TOPIC &&
-      status.remote.ntfy_token_set === false &&
-      status.remote.credentials?.length === 0,
+      status.remote.credentials?.length === 0 &&
+      remoteKeys(status.remote) === REMOTE_KEYS,
     `${cliBrief(term)}, remote ${status?.remote ? 'gesetzt' : 'null'}`,
   );
-  term = await cli(['--password-stdin', ...cliSetup, '--ntfy-token'], `${S.adminPassword}\n${S.cliNtfyToken}\n`);
-  status = await broker.send({ op: 'status' });
+  term = await cli(['--password-stdin', ...cliSetup, '--topic', 'x'], password);
   record(
-    'finksafe-cli remote setup --ntfy-token: Token aus der zweiten stdin-Zeile gesetzt, nie ausgegeben',
-    term.code === 0 && status?.remote?.ntfy_token_set === true && !`${term.stdout}${term.stderr}`.includes(S.cliNtfyToken),
+    'finksafe-cli remote setup mit unbekannter Option: „unbekannte Option: --topic“, Exit 64',
+    term.code === 64 && term.stderr.includes('unbekannte Option: --topic'),
     cliBrief(term),
   );
   term = await cli(['--password-stdin', 'remote', 'enroll'], password);
@@ -1377,17 +1339,12 @@ try {
     reply?.status === 'enrolled' && status?.remote?.credentials?.some((credential) => credential.id === cliPhone.id && credential.name === 'Terminal-iPhone') === true,
     outcome(reply),
   );
-  pushCount = (await ntfyPushes()).length;
+  pushCount = (await apnsPushes()).length;
   term = await cli(['--password-stdin', 'remote', 'test-push'], password);
-  pushes = await ntfyPushes(pushCount + 1);
   record(
-    'finksafe-cli remote test-push: Push an das Thema, mit dem Token aus dem Setup',
-    term.code === 0 &&
-      pushes.length === pushCount + 1 &&
-      pushes.at(-1).body?.topic === CLI_TOPIC &&
-      pushes.at(-1).body.title === 'Finksafe: Testnachricht' &&
-      pushes.at(-1).authorization === `Bearer ${S.cliNtfyToken}`,
-    `${cliBrief(term)}, ${pushes.length - pushCount} Push`,
+    'finksafe-cli remote test-push ohne Apple-Push: Exit 1, „Apple-Push nicht eingerichtet“, kein Push',
+    term.code === 1 && term.stderr.includes('Apple-Push nicht eingerichtet') && (await apnsPushes()).length === pushCount,
+    cliBrief(term),
   );
   term = await cli(['remote', 'status']);
   record(
@@ -1397,7 +1354,7 @@ try {
       term.stdout.includes(`Freigabeseite: ${APPROVAL_ORIGIN}`) &&
       term.stdout.includes('Terminal-iPhone') &&
       term.stdout.includes(`id ${cliPhone.id}`) &&
-      !term.stdout.includes(CLI_TOPIC),
+      !term.stdout.includes('Thema'),
     cliBrief(term),
   );
   term = await cli(['--password-stdin', 'remote', 'delete-passkey', cliPhone.id], password);
@@ -1405,13 +1362,13 @@ try {
   record('finksafe-cli remote delete-passkey <id>: Passkey gelöscht', term.code === 0 && status?.remote?.credentials?.length === 0, cliBrief(term));
   term = await cli(['remote', 'test-push']);
   record('finksafe-cli ohne Terminal und ohne --password-stdin: Exit 64', term.code === 64 && term.stderr.includes('braucht ein Terminal'), cliBrief(term));
-  pushCount = (await ntfyPushes()).length;
+  pushCount = (await apnsPushes()).length;
   const wrongRuns = [];
   for (let attempt = 0; attempt < 3; attempt += 1) wrongRuns.push(await cli(['--password-stdin', 'remote', 'test-push'], `${S.adminWrong}\n`));
   record('Falsches Passwort: Exit 1 „Passwort falsch (noch 2 Versuche)“', wrongRuns[0].code === 1 && wrongRuns[0].stderr.includes('Passwort falsch (noch 2 Versuche)'), cliBrief(wrongRuns[0]));
   record(
     'Zweites und drittes falsches Passwort: noch 1 Versuch, dann gesperrt; kein Push',
-    wrongRuns[1].code === 1 && wrongRuns[1].stderr.includes('noch 1 Versuch') && wrongRuns[2].code === 1 && wrongRuns[2].stderr.includes('gesperrt') && (await ntfyPushes()).length === pushCount,
+    wrongRuns[1].code === 1 && wrongRuns[1].stderr.includes('noch 1 Versuch') && wrongRuns[2].code === 1 && wrongRuns[2].stderr.includes('gesperrt') && (await apnsPushes()).length === pushCount,
     wrongRuns.slice(1).map(cliBrief).join(' | '),
   );
   term = await cli(['--password-stdin', 'remote', 'disable'], password);
@@ -1470,11 +1427,10 @@ try {
     reply?.error === 'not_configured' && pairBefore?.ok === false && pairBefore.error === 'not_configured',
     `${outcome(reply)}, ${outcome(pairBefore)}`,
   );
-  let ntfyCount = (await ntfyPushes()).length;
-  status = await broker.send({ op: 'remote_save', ...remote, ntfy_topic: '' });
+  status = await broker.send({ op: 'remote_save', ...remote });
   record(
-    'remote_save mit leerem ntfy-Thema (ntfy aus): eingerichtet, apns null, keine iPhones',
-    status?.ok === true && status.remote?.ntfy_topic === '' && status.remote.apns === null && status.remote.devices?.length === 0,
+    'remote_save: eingerichtet, apns null, keine iPhones',
+    status?.ok === true && status.remote?.apns === null && status.remote.devices?.length === 0,
     outcome(status),
   );
   const invalidApns = [
@@ -1657,7 +1613,6 @@ try {
 
   // Agent asks: APNs push to the paired iPhone, approval with the approval key while the agent waits.
   let apnsCount = (await apnsPushes()).length;
-  ntfyCount = (await ntfyPushes()).length;
   const phoneReason = `iPhone-Grund-${crypto.randomBytes(6).toString('hex')}`;
   reply = await access({ entries: ['Bearer E2E RW', E.payload], minutes: 5, reason: `Deploy ${phoneReason}`, wait_seconds: 0 });
   const p1 = reply.request_id;
@@ -1700,7 +1655,6 @@ try {
     String(ap?.authorization).startsWith('bearer ') && ap.jwt?.valid === true && ap.jwt.kid === APNS_KEY && ap.jwt.iss === APNS_TEAM && Math.abs(ap.jwt.iat - sentAt) < 120,
     JSON.stringify(ap?.jwt ?? null),
   );
-  record('Leeres ntfy-Thema: kein ntfy-Push', (await ntfyPushes()).length === ntfyCount);
   api = await phoneCall(iphone, 'status');
   const seen = api.json?.pending?.find((pending) => pending.id === p1);
   record(
@@ -2168,7 +2122,7 @@ try {
   reply = await broker.send({ op: 'remote_test_push' });
   const testPushes = (await apnsPushes(apnsCount + 1)).slice(apnsCount);
   record(
-    'remote_test_push: Testnachricht per APNs an das neue Token (ntfy aus), ohne Kategorie',
+    'remote_test_push: Testnachricht per APNs an das neue Token, ohne Kategorie',
     reply?.ok === true &&
       reply.push === 'sent' &&
       testPushes.length === 1 &&
@@ -2396,10 +2350,9 @@ try {
     }
     await broker.send({ op: 'lock' });
     // Fernfreigabe on again with a passkey: request_access from the container opens a pending request.
-    status = await broker.send({ op: 'remote_save', ...remote, ntfy_token: S.ntfyToken });
+    status = await broker.send({ op: 'remote_save', ...remote });
     reply = await enrollDevice(softAuthenticator('localhost'), 'iPhone');
     record('Fernfreigabe für die Container-Prüfung eingerichtet', status?.ok === true && reply?.status === 'enrolled', `${outcome(status)}, ${outcome(reply)}`);
-    pushCount = (await ntfyPushes()).length;
     const locked = await compose(['run', '--rm', '-T', '-e', `FINKSAFE_CHECK_ACCESS=${E.form}`, ...checkEnv, '--entrypoint', 'node', 'agent', '/opt/finksafe/agent-check.mjs', '--mcp-only']);
     agentVisible.push(locked.stdout, locked.stderr);
     let lockedReport = {};
@@ -2410,17 +2363,14 @@ try {
     const containerAccess = lockedReport.mcp?.access;
     status = await broker.send({ op: 'status' });
     const containerPending = status?.pending_requests?.find((pending) => pending.id === containerAccess?.request_id);
-    pushes = await ntfyPushes(pushCount + 1);
     record(
-      'Container: request_access über Gateway → pending; offene Anfrage vom Agenten E2E-Container, Push gesendet',
+      'Container: request_access über Gateway → pending; offene Anfrage vom Agenten E2E-Container',
       containerAccess?.status === 'pending' &&
         containerAccess.entries?.join() === 'Formular E2E' &&
         containerAccess.minutes === 5 &&
         containerPending?.agent?.name === 'E2E-Container' &&
-        containerPending.entries?.join() === E.form &&
-        pushes.length === pushCount + 1 &&
-        pushes.at(-1).body?.click === `${APPROVAL_ORIGIN}/r/${containerAccess.request_id}`,
-      `${brief(containerAccess)}, ${pushes.length - pushCount} Push`,
+        containerPending.entries?.join() === E.form,
+      brief(containerAccess),
     );
     status = await broker.send({ op: 'deny_request', id: containerAccess?.request_id });
     reply = await broker.send({ op: 'remote_disable' });
@@ -2781,7 +2731,6 @@ try {
       [
         ['adminPassword', S.adminPassword],
         ['adminWrong', S.adminWrong],
-        ['cliNtfyToken', S.cliNtfyToken],
         ['bearerRw (finksafe-cli run)', S.bearerRw],
         ...(execAgentKey ? [['Agentenschlüssel (Befehle)', execAgentKey]] : []),
         ...apnsKeyParts.map((value, index) => [`APNs-Schlüssel (.p8) Teil ${index + 1}`, value]),
@@ -2880,7 +2829,6 @@ try {
   const gone = spawnSync('security', ['find-generic-password', '-s', VAULT_SERVICE, '-a', vaultAccount], { encoding: 'utf8' });
   record('Aufräumen: kein e2e-Eintrag im Schlüsselbund', gone.status !== 0);
   await mocks?.close();
-  await ntfy?.close();
   await apns?.close();
 }
 
