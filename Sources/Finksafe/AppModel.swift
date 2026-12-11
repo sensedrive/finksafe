@@ -176,6 +176,19 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Touch ID, then `copy_secret`; the value goes straight to the clipboard and is not kept.
+    func copySecret(entry: Entry, field: PluginField) async {
+        guard await authenticate("„\(field.label)“ von „\(entry.name)“ kopieren") else { return }
+        switch await call("copy_secret", ["id": entry.id, "field": field.key]) {
+        case .ok(let reply):
+            guard let value = reply["value"] as? String else { return show(brokerMessage("unknown"), .failure) }
+            Clipboard.copySecret(value)
+            show("\(field.label) kopiert – die Zwischenablage wird nach \(Int(Clipboard.secretLifetime)) Sekunden geleert.", .success)
+        case .failure(let code):
+            show(brokerMessage(code), .failure)
+        }
+    }
+
     func createPasskey(entryID: String, field: String) async {
         report(await call("passkey_create", ["id": entryID, "field": field]), success: "Passkey erstellt und bei der Seite registriert.")
     }

@@ -185,7 +185,7 @@ Agent und Eintrag; in der Detailansicht eines Eintrags stehen seine letzten Akti
 
 - **Agentenaktionen:** `list_entries`, `check_login`, `request` (Methode und Pfad, z. B. `PATCH /api/pages/12` →
   `HTTP 200`), `unlock`, `lock`. Auch abgewiesene Anfragen (`locked`, `invalid_request`, `denied`).
-- **App-Aktionen:** Freigabe per Touch ID, Sperren, Einträge speichern/löschen, Verbindung testen, OTP-Code anzeigen,
+- **App-Aktionen:** Freigabe per Touch ID, Sperren, Einträge speichern/löschen, Verbindung testen, OTP-Code anzeigen, Geheimnis kopieren,
   Passkeys, Agentenschlüssel erstellen/widerrufen, Tresor freigeben.
 - **Wer:** Mit Agentenschlüssel ist der Name **verifiziert** (Name des Schlüssels, grünes Siegel). Ohne Schlüssel
   steht dort `FINKSAFE_AGENT_NAME` oder der MCP-Client aus dem Handshake (z. B. `claude-code 2.1.341`) als „nicht
@@ -196,6 +196,14 @@ Agent und Eintrag; in der Detailansicht eines Eintrags stehen seine letzten Akti
   `<HMAC> <JSON>`. Das HMAC verkettet jede Zeile mit der vorherigen; der Schlüssel liegt im Tresor. Ändern, Einfügen
   oder Löschen einer Zeile zeigt die App als „Protokoll wurde verändert (ab Eintrag N)“. Abschneiden am Ende und
   Löschen der ganzen Datei sind so nicht erkennbar.
+
+## Kopieren
+
+Benutzername, Adresse und andere Textfelder kopiert das Symbol neben dem Wert. Passwörter und Tokens: „Kopieren“
+(Touch ID) legt den Wert in die Zwischenablage – nur auf diesem Mac (nicht per Universal Clipboard aufs iPhone),
+als „concealed/transient“ markiert (Zwischenablage-Verläufe speichern ihn nicht) und nach 60 Sekunden wieder
+gelöscht, sofern du inzwischen nichts anderes kopiert hast. Angezeigt wird der Wert nie. Jede Kopie steht im Audit-Log.
+Solange der Wert in der Zwischenablage liegt, kann ihn jedes Programm auf dem Mac lesen – auch ein Agent mit Shell.
 
 ## OTP und Passkeys
 
@@ -347,7 +355,7 @@ sh /opt/finksafe/register-claude.sh` ausführen.
 
 | Grenze | Umsetzung | Automatisch geprüft |
 |---|---|---|
-| Geheimnisse nur im Broker | Ein Schlüsselbund-Eintrag (Tresor), lesbar nur für die signierte Broker-Binary; App bekommt nie Werte zurück | Fremdes Programm liest still → abgelehnt; Status zeigt Geheimnisse nur als „gesetzt“ |
+| Geheimnisse nur im Broker | Ein Schlüsselbund-Eintrag (Tresor), lesbar nur für die signierte Broker-Binary; die App bekommt einen Wert nur nach Touch ID zum Kopieren (`copy_secret`, `totp_code`) | Fremdes Programm liest still → abgelehnt; Status zeigt Geheimnisse nur als „gesetzt“ |
 | Steuerung nur aus der App | Private stdin/stdout-Pipe; Produktiv-Broker startet nur unter der signierten App und nur mit intaktem Bundle (Plugins) | Fremder Start → Exit 78 |
 | Freigabe | Touch ID (Auswahl), Passkey-Fernfreigabe oder Agentenschlüssel; ≤ 60 min, kein Verlängern, Neustart sperrt; Sperre bricht ab | Unit-Tests mit kontrollierbarer Uhr; E2E: 3-s-Frist, Sperre/Ablauf während langsamer Anfrage, Neustart, Teilmengen |
 | Fernfreigabe | Passkey (ES256, Nutzerverifikation) über eine einmalige Challenge je Anfrage, Herkunft und RP-ID fest; Seite nur im Tailnet; POST nur als JSON | Unit-Tests: falsche Challenge/Herkunft/RP-ID/Typ, ohne UV, manipulierte Signatur, fremder Passkey, Zähler-Replay; E2E mit Software-Authenticator |
@@ -356,7 +364,8 @@ sh /opt/finksafe/register-claude.sh` ausführen.
 | Audit-Log | Jede Agenten- und App-Aktion, HMAC-verkettet, Schlüssel im Tresor | Einträge mit Agent, Aktion, Ergebnis; verifizierter Name nur mit Schlüssel; geänderte Zeile → `broken` |
 | Agent in der VM | Docker-Desktop-VM, internes Netz, Gateway | Kein Mac-Schlüsselbund, keine Mac-Prozesse, Mac per Name/IP nicht erreichbar, kein Internet außer Allowlist; Anfragen über das Gateway funktionieren |
 
-Ein Agent mit Shell-Zugriff **direkt auf dem Mac** ist nicht wirksam getrennt: Er könnte die App umbauen und neu
+Ein Agent mit Shell-Zugriff **direkt auf dem Mac** ist nicht wirksam getrennt (das gilt auch für kopierte Passwörter,
+solange sie in der Zwischenablage liegen): Er könnte die App umbauen und neu
 signieren, Schlüsselbund-Dialoge auslösen oder (mit Bedienungshilfen-Rechten) die App bedienen; Touch ID bleibt
 dann trotzdem nötig, ein ausgegebener Agentenschlüssel nicht. Echte Trennung bietet die Agentenlaufzeit.
 Session-Tokens und Passwörter liegen während einer Anfrage im Speicher des Brokers.

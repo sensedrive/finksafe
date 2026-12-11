@@ -34,7 +34,7 @@ const APPROVAL_ORIGIN = `https://localhost:${APPROVAL_PORT}`;
 const VAULT_SERVICE = 'de.finksmart.finksafe.e2e.vault';
 const EXPECTED_TOOLS = ['check_login', 'list_entries', 'lock', 'request', 'request_access', 'unlock'];
 // Control replies only the app sees (after Touch ID); everything else must be free of secrets.
-const APP_ONLY_OPS = new Set(['create_agent_key', 'totp_code', 'remote_enroll']);
+const APP_ONLY_OPS = new Set(['create_agent_key', 'totp_code', 'remote_enroll', 'copy_secret']);
 const withContainer = !process.argv.includes('--no-container');
 // A real Claude Code session in the VM needs the agent's own credential in .env.agent (never read here).
 const withClaude = withContainer && fs.existsSync(path.join(ROOT, '.env.agent'));
@@ -680,6 +680,18 @@ try {
   record('totp_code: 6 Stellen, passt zum Geheimnis (Base32)', reply?.ok === true && /^\d{6}$/.test(reply.code) && totpMatches(seeds.form, reply.code) && reply.remaining >= 1 && reply.remaining <= 30);
   reply = await broker.send({ op: 'totp_code', id: E.directus, field: directusTotp });
   record('totp_code: passt zum Geheimnis (otpauth-URI)', reply?.ok === true && /^\d{6}$/.test(reply.code) && totpMatches(seeds.directus, reply.code));
+
+  // Copy a password (the app asks for Touch ID first and clears the clipboard after 60 s).
+  reply = await broker.send({ op: 'copy_secret', id: E.payload, field: 'password' });
+  record('copy_secret: liefert das Passwort an die App', reply?.ok === true && reply.value === S.payloadPassword);
+  reply = await broker.send({ op: 'copy_secret', id: E.payload, field: 'email' });
+  record('copy_secret: Textfeld → abgelehnt', reply?.ok === false && reply.error === 'unknown_entry', brief(reply));
+  reply = await broker.send({ op: 'copy_secret', id: E.form, field: totpField('e2e-form') });
+  record('copy_secret: OTP-Geheimnis → abgelehnt (nur der Code über totp_code)', reply?.ok === false, brief(reply));
+  reply = await broker.send({ op: 'copy_secret', id: E.passkey, field: 'passkey' });
+  record('copy_secret: Passkey → abgelehnt', reply?.ok === false, brief(reply));
+  reply = await broker.send({ op: 'copy_secret', id: 'gibt-es-nicht', field: 'password' });
+  record('copy_secret: unbekannter Eintrag → abgelehnt', reply?.ok === false && reply.error === 'unknown_entry', brief(reply));
 
   // Passkey: register against a real WebAuthn RP, then log in without the password.
   reply = await broker.send({ op: 'passkey_create', id: E.payload, field: 'passkey' });
@@ -1433,7 +1445,7 @@ try {
   // Audit log: every agent call and app action, newest first, HMAC-chained (contract "Audit log").
   const AGENT_ACTIONS = new Set(['list_entries', 'check_login', 'request', 'unlock', 'lock', 'request_access', 'remote_admin']);
   const APP_ACTIONS = new Set([
-    'grant', 'lock', 'save_entry', 'delete_entry', 'check_entry', 'totp_code', 'passkey_create', 'passkey_delete', 'create_agent_key', 'revoke_agent_key', 'reload_vault',
+    'grant', 'lock', 'save_entry', 'delete_entry', 'check_entry', 'totp_code', 'copy_secret', 'passkey_create', 'passkey_delete', 'create_agent_key', 'revoke_agent_key', 'reload_vault',
     'approve_request', 'deny_request', 'request_expired',
     'remote_save', 'remote_disable', 'remote_enroll', 'remote_credential_delete', 'remote_credential_rename', 'remote_test_push',
   ]);
@@ -1559,13 +1571,14 @@ try {
     ['save_entry je Eintrag', Object.values(E).every((id) => appDid('save_entry', (r) => r.entry?.id === id))],
     ['check_entry success/invalid_credentials', appDid('check_entry', (r) => r.entry?.id === E.payload && r.result === 'success') && appDid('check_entry', (r) => r.entry?.id === E.payload && r.result === 'invalid_credentials')],
     ['totp_code', appDid('totp_code', (r) => r.entry?.id === E.form) && appDid('totp_code', (r) => r.entry?.id === E.directus)],
+    ['copy_secret mit Feld, abgelehnte als Fehler', appDid('copy_secret', (r) => r.entry?.id === E.payload && r.detail === 'password' && r.result === 'ok') && appDid('copy_secret', (r) => r.result === 'unknown_entry')],
     ['passkey_create', appDid('passkey_create', (r) => r.entry?.id === E.passkey)],
     ['create_agent_key mit Schlüsselname', appDid('create_agent_key', (r) => (r.detail ?? '').includes('E2E-Agent'))],
     ['revoke_agent_key', appDid('revoke_agent_key')],
     ['lock', appDid('lock')],
   ].filter(([, ok]) => !ok);
   record(
-    'Audit: App-Aktionen grant, save_entry, check_entry, totp_code, passkey_create, create/revoke_agent_key, lock als Finksafe-App',
+    'Audit: App-Aktionen grant, save_entry, check_entry, totp_code, copy_secret, passkey_create, create/revoke_agent_key, lock als Finksafe-App',
     missingApp.length === 0,
     missingApp.map(([label]) => `fehlt: ${label}`).join('; '),
   );
@@ -1684,7 +1697,7 @@ try {
     ['MCP-Antworten', agentVisible.join('\n'), withKey, true],
     ['MCP-Server stderr', fs.existsSync(logs.mcp) ? fs.readFileSync(logs.mcp, 'utf8') : '', withKey, false],
     ['Broker-Log', fs.existsSync(logs.broker) ? fs.readFileSync(logs.broker, 'utf8') : '', withKey, false],
-    ['Broker-Steuerantworten (ohne create_agent_key/totp_code)', broker.control.filter((entry) => !APP_ONLY_OPS.has(entry.op)).map((entry) => entry.line).join('\n'), withKey, true],
+    ['Broker-Steuerantworten (ohne create_agent_key/totp_code/copy_secret)', broker.control.filter((entry) => !APP_ONLY_OPS.has(entry.op)).map((entry) => entry.line).join('\n'), withKey, true],
     ['Mock-Logs', `${fs.readFileSync(logs.mocks, 'utf8')}\n${JSON.stringify(Object.fromEntries(['payload', 'directus', 'form', 'passkey', 'bearer'].map((key) => [key, mocks[key].requests])))}`, withKey, true],
     ['Audit-Protokoll', fs.existsSync(auditFile) ? fs.readFileSync(auditFile, 'utf8') : '', withKey, true],
     ['Prozessargumente und Umgebung (ps -E, ohne Agentenschlüssel)', spawnSync('ps', ['-axwwE', '-o', 'command='], { encoding: 'utf8', maxBuffer: 64 << 20 }).stdout, keyless, true],

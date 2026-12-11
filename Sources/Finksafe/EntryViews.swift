@@ -180,12 +180,15 @@ struct FieldRow: View {
             switch field.kind {
             case .text, .url:
                 if let value = entry.values[field.key], !value.isEmpty {
-                    Text(value).textSelection(.enabled)
+                    HStack(spacing: 8) {
+                        Text(value).textSelection(.enabled)
+                        CopyButton(help: "\(field.label) kopieren") { Clipboard.copy(value) }
+                    }
                 } else {
                     Text("–").foregroundStyle(.tertiary)
                 }
             case .secret:
-                SecretState(isSet: entry.secrets[field.key] == true)
+                SecretRow(entry: entry, field: field)
             case .totp:
                 if entry.secrets[field.key] == true {
                     TOTPRow(entry: entry, field: field)
@@ -213,6 +216,56 @@ struct SecretState: View {
                 .foregroundStyle(isSet ? Color.green : Color.secondary)
                 .background(Capsule().fill((isSet ? Color.green : Color.secondary).opacity(0.15)))
         }
+    }
+}
+
+/// A set secret can be copied after Touch ID; the value is never shown.
+struct SecretRow: View {
+    @EnvironmentObject private var model: AppModel
+    let entry: Entry
+    let field: PluginField
+    @State private var copying = false
+
+    var body: some View {
+        let isSet = entry.secrets[field.key] == true
+        HStack(spacing: 10) {
+            SecretState(isSet: isSet)
+            if isSet {
+                Button {
+                    Task {
+                        copying = true
+                        await model.copySecret(entry: entry, field: field)
+                        copying = false
+                    }
+                } label: {
+                    Label("Kopieren", systemImage: "doc.on.doc")
+                }
+                .disabled(copying || !model.brokerRunning)
+                .help("Mit Touch ID in die Zwischenablage kopieren (wird nach \(Int(Clipboard.secretLifetime)) s geleert)")
+            }
+        }
+    }
+}
+
+/// Small borderless copy icon that confirms with a checkmark.
+struct CopyButton: View {
+    let help: String
+    let action: () -> Void
+    @State private var copied = false
+
+    var body: some View {
+        Button {
+            action()
+            copied = true
+            Task {
+                try? await Task.sleep(for: .seconds(1.5))
+                copied = false
+            }
+        } label: {
+            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+        }
+        .buttonStyle(.borderless)
+        .help(help)
     }
 }
 
@@ -248,6 +301,7 @@ struct TOTPRow: View {
                 }
                 .frame(width: 30, height: 30)
                 Spacer()
+                CopyButton(help: "Code kopieren") { Clipboard.copySecret(code) }
                 Button("Ausblenden") { hide() }
                     .buttonStyle(.borderless)
             }

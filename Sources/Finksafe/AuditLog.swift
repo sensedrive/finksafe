@@ -87,6 +87,7 @@ func auditActionLabel(_ action: String) -> String {
     case "delete_entry": return "Eintrag gelöscht"
     case "check_entry": return "Verbindung getestet"
     case "totp_code": return "OTP-Code angezeigt"
+    case "copy_secret": return "Geheimnis kopiert"
     case "passkey_create": return "Passkey erstellt"
     case "passkey_delete": return "Passkey gelöscht"
     case "create_agent_key": return "Agentenschlüssel erstellt"

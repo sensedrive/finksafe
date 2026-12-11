@@ -467,6 +467,12 @@ func handle(_ request: JSON) -> JSON {
         logLine("finksafe-broker", "check_entry \(id) -> \(result.rawValue)")
         return .object(["ok": .bool(true), "result": .string(result.rawValue)])
 
+    case "copy_secret":
+        // The app asks only after Touch ID and puts the value on this Mac's clipboard for a short time.
+        guard let (entry, field) = entryAndField(request, type: .secret) else { return failure("unknown_entry") }
+        guard let value = entry.values[field.key], !value.isEmpty else { return failure("not_configured") }
+        return .object(["ok": .bool(true), "value": .string(value)])
+
     case "totp_code":
         guard let (entry, field) = entryAndField(request, type: .totp) else { return failure("unknown_entry") }
         guard let totp = entry.values[field.key].flatMap(TOTP.parse) else { return failure("not_configured") }
@@ -604,7 +610,7 @@ func auditAppAction(_ request: JSON, _ response: JSON, before: VaultData, starte
         target = entry(saved ?? inputID)
         let plugin = request["entry"]?["plugin"].map(\.text) ?? "?"
         detail = "\(inputID == nil ? "neu" : "geändert") · \(plugins[plugin]?.name ?? plugin)"
-    case "totp_code", "passkey_create", "passkey_delete":
+    case "totp_code", "passkey_create", "passkey_delete", "copy_secret":
         detail = field
     case "grant":
         let seconds: Int = if case .number(let value)? = request["seconds"] { Int(value) } else { 3600 }
