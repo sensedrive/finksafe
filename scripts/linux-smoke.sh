@@ -147,7 +147,7 @@ check "Nach lock: request → locked" test "$(request /v2/account | field status
 
 # --- Not-Aus (ADR 0009): auslösen, durchsetzen, über einen Neustart halten, aufheben
 unlock() { # [port] → reply
-  printf '{"op":"unlock","agent_key":"%s","agent":{"client":"smoke","key":"%s"}}' "$agent_key" "$agent_key" | agent "$@"
+  printf '{"op":"unlock","agent_key":"%s","agent":{"client":"smoke","key":"%s"}}' "$agent_key" "$agent_key" | agent_at "${1:-47123}"
 }
 admin_json() { # [socket] – control request as root on the admin socket → reply
   python3 -c '
