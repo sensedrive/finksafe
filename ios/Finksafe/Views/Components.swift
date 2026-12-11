@@ -46,7 +46,7 @@ struct EntryIcon: View {
             .font(.system(size: 15, weight: .semibold))
             .foregroundStyle(granted ? Color.white : Color.accentColor)
             .frame(width: 32, height: 32)
-            .background(granted ? Color.accentColor : Color.accentColor.opacity(0.14),
+            .background(granted ? Color.green : Color.accentColor.opacity(0.14),
                         in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 }
