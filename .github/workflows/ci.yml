@@ -18,6 +18,11 @@ jobs:
         run: swift test
       - name: Plugin tests
         run: .build/debug/finksafe-plugin-test plugins
+      - name: App bundle (icon and asset catalog)
+        run: |
+          scripts/build-app.sh
+          test -f build/Finksafe.app/Contents/Resources/AppIcon.icns
+          test -f build/Finksafe.app/Contents/Resources/Assets.car
       - uses: actions/setup-node@v4
         with:
           node-version: 22

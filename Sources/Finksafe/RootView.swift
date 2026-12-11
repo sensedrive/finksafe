@@ -368,7 +368,7 @@ struct NoticeBanner: View {
 
     private func color(_ tone: AppModel.Notice.Tone) -> Color {
         switch tone {
-        case .info: return .blue
+        case .info: return .accentColor
         case .success: return .green
         case .failure: return .orange
         }
