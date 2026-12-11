@@ -126,7 +126,7 @@ func auditResultColor(_ result: String?) -> Color? {
     }
     switch result {
     case "ok", "success", "unlocked": return .green
-    case "denied", "emergency_stop", "triggered": return .red
+    case "denied", "emergency_stop": return .red
     case "locked", "expired", "timeout", "not_granted": return .orange
     default: return result.hasPrefix("invalid") || result == "secret_in_arguments" ? .red : nil
     }
