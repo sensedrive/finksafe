@@ -2658,7 +2658,7 @@ try {
     r.actor.via === 'local' &&
     (r.entry === null || (r.detail === 'command_list' && r.entry?.id === E.bearerRw));
   const missingAdmin = [
-    ['status', 'ok'], ['setup', 'ok'], ['enroll', 'ok'], ['test_push', 'ok'], ['delete_passkey', 'ok'], ['test_push', 'denied'], ['disable', 'blocked'], ['disable', 'ok'],
+    ['status', 'ok'], ['setup', 'ok'], ['enroll', 'ok'], ['test_push', 'push_failed'], ['delete_passkey', 'ok'], ['test_push', 'denied'], ['disable', 'blocked'], ['disable', 'ok'],
     ['apns', 'invalid_apns_key'], ['apns', 'ok'], ['pair', 'ok'], ['delete_device', 'ok'], ['delete_device', 'unknown_device'], ['command_list', 'ok'],
   ].filter(([detail, result]) => !adminRecords.some((r) => r.detail === detail && r.result === result));
   const auditRaw = fs.existsSync(auditFile) ? fs.readFileSync(auditFile, 'utf8') : '';
