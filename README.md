@@ -169,15 +169,17 @@ Ohne Zugang zur App (z. B. per SSH über Tailscale) geht die Einrichtung mit dem
 kennt, kommt ohnehin an den Schlüsselbund. Nach 3 falschen Passwörtern ist der Weg bis zum nächsten App-Start
 gesperrt. Das Passwort nur in einem eigenen Terminal eingeben, nie in einer Agentensitzung.
 
+`make install` legt `finksafe-cli` in den `PATH` (Homebrew-`bin`, sonst `/usr/local/bin`); sonst liegt es unter
+`/Applications/Finksafe.app/Contents/MacOS/finksafe-cli`.
+
 ```sh
-F=/Applications/Finksafe.app/Contents/MacOS/finksafe-cli
-$F remote setup        # Tailscale-Adresse, zufälliges ntfy-Thema, tailscale serve; zeigt das Thema zum Abonnieren
-$F remote test-push    # Testnachricht aufs iPhone
-$F remote enroll       # Link + QR-Code: auf dem iPhone öffnen, „Passkey anlegen“ mit Face ID
-$F remote status       # ohne Passwort: eingerichtet?, Passkeys, offene Anfragen
+finksafe-cli remote setup        # Tailscale-Adresse, zufälliges ntfy-Thema, tailscale serve; zeigt das Thema zum Abonnieren
+finksafe-cli remote test-push    # Testnachricht aufs iPhone
+finksafe-cli remote enroll       # Link + QR-Code: auf dem iPhone öffnen, „Passkey anlegen“ mit Face ID
+finksafe-cli remote status       # ohne Passwort: eingerichtet?, Passkeys, offene Anfragen
 ```
 
-Weitere Befehle: `remote delete-passkey <id>`, `remote disable`, Optionen siehe `$F --help`.
+Weitere Befehle: `remote delete-passkey <id>`, `remote disable`, Optionen siehe `finksafe-cli --help`.
 
 ## Audit-Log
 

@@ -36,6 +36,7 @@ sandbox:
 install: build
 	-osascript -e 'quit app "Finksafe"'
 	ditto build/Finksafe.app /Applications/Finksafe.app
+	-ln -sf /Applications/Finksafe.app/Contents/MacOS/finksafe-cli "$$(brew --prefix 2>/dev/null || echo /usr/local)/bin/finksafe-cli"
 	open /Applications/Finksafe.app
 
 # make release VERSION=0.3.0 NOTES="…"
