@@ -1,6 +1,9 @@
 // Not-Aus (ADR 0009): one state for the whole Verbund. Stored in the vault (survives a restart) and synced as the
 // record `notaus/verbund`; every instance that took a version over acknowledges it with `notaus_ack/<device id>` in
 // its own device document. Merging: higher version wins, on a tie „active“ wins (SyncMerge.wins).
+// Direct way (ADR 0010): the record, sealed with the vault key, goes straight to the approval page of every other
+// instance; whoever cannot open it with a key of the Verbund is no Verbund device.
+import Crypto
 import Foundation
 
 /// The Not-Aus as stored in the vault and in the sync record (without its version: that is the record's rev).
@@ -122,6 +125,21 @@ enum EmergencyRecords {
         return try? JSONDecoder.vault.decode(T.self, from: json.data())
     }
 
+    /// Gives a local change of the Not-Aus its version now (as the next sync run would) and acknowledges it, so the
+    /// direct way can send it before the sync folder is read.
+    static func stamp(_ stop: EmergencyStop, into state: inout SyncState, now: Date = Date()) {
+        guard let data = json(stop) else { return }
+        var clock = max(state.clock, state.records.values.map(\.rev).max() ?? 0)
+        let current = state.records[EmergencyStop.recordID]
+        if current.map({ $0.deleted || SyncMerge.canonical($0.data) != SyncMerge.canonical(data) }) ?? true {
+            clock += 1
+            state.records[EmergencyStop.recordID] = SyncRecord(kind: EmergencyStop.kind, key: EmergencyStop.key, rev: clock,
+                                                               by: state.deviceID, deleted: false, data: data)
+        }
+        acknowledge(&state.records, me: state.deviceID, clock: &clock, now: now)
+        state.clock = clock
+    }
+
     /// Writes this device's acknowledgement when it holds a newer version than it acknowledged.
     static func acknowledge(_ winners: inout [String: SyncRecord], me: String, clock: inout UInt64, now: Date = Date()) {
         guard let record = winners[EmergencyStop.recordID], !record.deleted, (decode(record.data) as EmergencyStop?) != nil else { return }
@@ -130,6 +148,97 @@ enum EmergencyRecords {
         guard let data = (try? JSONEncoder.vault.encode(EmergencyAck(version: record.rev, time: now))).flatMap(JSON.init(data:)) else { return }
         clock += 1
         winners[id] = SyncRecord(kind: EmergencyStop.ackKind, key: me, rev: clock, by: me, deleted: false, data: data)
+    }
+}
+
+// MARK: direct way (ADR 0010)
+
+/// What the receiving instance answers on the direct way.
+public struct EmergencyReceipt: Sendable, Equatable {
+    /// The receiving device.
+    public let deviceID: String
+    /// Version of the Not-Aus it holds now (the sent one, or a newer one it already had).
+    public let version: UInt64
+    /// Set when it took the sent state over (lock down, audit); nil = it held that state or a newer one already.
+    public let change: EmergencyChange?
+    /// The sent record won the merge and was acknowledged: the acknowledgement still has to reach the sync folder.
+    public let tookOver: Bool
+}
+
+/// `POST /api/notaus`: the record `notaus/verbund`, sealed with a vault key of the Verbund (ChaChaPoly, additional data
+/// `finksafe-notaus-v1|<key id>`). Nothing in it is readable without that key.
+enum EmergencyMessage {
+    static let purpose = "finksafe-notaus-v1"
+
+    private static func additionalData(_ keyID: String) -> Data { Data((purpose + "|" + keyID).utf8) }
+
+    static func seal(_ record: SyncRecord, key: SymmetricKey, keyID: String) -> JSON? {
+        guard let plain = try? JSONEncoder.vault.encode(record),
+              let box = try? ChaChaPoly.seal(plain, using: key, authenticating: additionalData(keyID)) else { return nil }
+        return .object(["v": .number(1), "key_id": .string(keyID), "box": .string(box.combined.base64EncodedString())])
+    }
+
+    /// The record if a held key opens it and it is a Not-Aus state; nil otherwise.
+    static func open(_ message: JSON, keys: [String: SymmetricKey]) -> (keyID: String, record: SyncRecord, stop: EmergencyStop)? {
+        guard message["v"] == .number(1), case .string(let keyID)? = message["key_id"], let key = keys[keyID],
+              case .string(let text)? = message["box"], let combined = Data(base64Encoded: text),
+              let box = try? ChaChaPoly.SealedBox(combined: combined),
+              let plain = try? ChaChaPoly.open(box, using: key, authenticating: additionalData(keyID)),
+              let record = try? JSONDecoder.vault.decode(SyncRecord.self, from: plain),
+              record.kind == EmergencyStop.kind, record.key == EmergencyStop.key, !record.deleted,
+              let stop: EmergencyStop = EmergencyRecords.decode(record.data)
+        else { return nil }
+        return (keyID, record, stop)
+    }
+}
+
+extension SyncEngine {
+    /// The Not-Aus state of this device, sealed for the direct way; a local change gets its version first. nil without
+    /// a Verbund (or while waiting for approval) or without any state.
+    public func emergencyMessage() -> JSON? {
+        let sealed: (record: SyncRecord, keyID: String, key: SymmetricKey)?? = try? vault.mutate { data in
+            guard var state = data.sync, let keyID = state.currentKeyID, let key = Self.vaultKeys(state)[keyID],
+                  let stop = data.notaus else { return nil }
+            EmergencyRecords.stamp(stop, into: &state)
+            data.sync = state
+            return state.records[EmergencyStop.recordID].map { ($0, keyID, key) }
+        }
+        guard let sealed = sealed ?? nil else { return nil }
+        return EmergencyMessage.seal(sealed.record, key: sealed.key, keyID: sealed.keyID)
+    }
+
+    /// A state that came on the direct way: merged like one from the sync folder (higher version wins, on a tie
+    /// „active“), taken over and acknowledged. nil = not openable with a key of the Verbund, sealed with a key a removed
+    /// device holds, or written by a removed device – the caller answers 403 and records nothing.
+    public func receiveEmergency(_ message: JSON) -> EmergencyReceipt? {
+        guard vault.readable, let state = vault.snapshot().sync, state.currentKeyID != nil,
+              let opened = EmergencyMessage.open(message, keys: Self.vaultKeys(state)),
+              !state.revoked.contains(opened.record.by) else { return nil }
+        let revoked = Set(state.revoked)
+        if !revoked.isEmpty {
+            let holders = SyncFolder.envelopeHolders(keyID: opened.keyID, in: URL(fileURLWithPath: state.folder))
+            guard holders.isDisjoint(with: revoked) else { return nil }
+        }
+        let receipt: EmergencyReceipt?? = try? vault.mutate { data in
+            guard var state = data.sync else { return nil }
+            let previous = data.notaus
+            // An own change not synced yet competes with its version, as in a sync run.
+            if let previous { EmergencyRecords.stamp(previous, into: &state) }
+            var change: EmergencyChange?
+            let tookOver = state.records[EmergencyStop.recordID].map { SyncMerge.wins(opened.record, over: $0) } ?? true
+            if tookOver {
+                state.records[EmergencyStop.recordID] = opened.record
+                var clock = max(state.clock, opened.record.rev)
+                EmergencyRecords.acknowledge(&state.records, me: state.deviceID, clock: &clock)
+                state.clock = clock
+                data.notaus = opened.stop
+                if previous != opened.stop { change = EmergencyChange(previous: previous, adopted: opened.stop) }
+            }
+            data.sync = state
+            return EmergencyReceipt(deviceID: state.deviceID, version: state.emergencyVersion ?? opened.record.rev, change: change,
+                                    tookOver: tookOver)
+        }
+        return receipt ?? nil
     }
 }
 
@@ -151,13 +260,15 @@ public struct EmergencyInstance: Sendable, Equatable {
 
 extension SyncStatus {
     /// Members running Finksafe (macOS, Linux; not the iPhone), not removed, with their acknowledgement of `stop`.
-    public func emergencyInstances(stop: EmergencyStop?, state: SyncState?) -> [EmergencyInstance] {
+    /// `direct`: acknowledgements that came back on the direct way and are not in the sync folder yet.
+    public func emergencyInstances(stop: EmergencyStop?, state: SyncState?, direct: [String: EmergencyAck] = [:]) -> [EmergencyInstance] {
         guard configured, let state else { return [] }
         let record = state.records[EmergencyStop.recordID]
         // A local change not synced yet has no version: only this device holds it.
         let synced = record.flatMap { EmergencyRecords.decode($0.data) as EmergencyStop? } == stop
         let version = synced ? state.emergencyVersion : nil
-        let acks = state.emergencyAcks
+        var acks = state.emergencyAcks
+        for (id, ack) in direct where ack.version > (acks[id]?.version ?? 0) { acks[id] = ack }
         return members.filter { !$0.revoked && ["macos", "linux"].contains($0.platform) }.map { member in
             var confirmedAt: Date?
             if let version, let ack = acks[member.id], ack.version >= version { confirmedAt = ack.time }

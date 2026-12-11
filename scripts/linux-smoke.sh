@@ -46,6 +46,7 @@ finish() {
   echo "$pass" >/report/pass
   echo "$failed" >/report/fail
   [ -n "${broker:-}" ] && kill "$broker" 2>/dev/null
+  [ -n "${broker2:-}" ] && kill "$broker2" 2>/dev/null
   [ -n "${mock:-}" ] && kill "$mock" 2>/dev/null
   return 0
 }
@@ -145,18 +146,21 @@ check "finksafe-cli lock" cli lock
 check "Nach lock: request → locked" test "$(request /v2/account | field status)" = "locked"
 
 # --- Not-Aus (ADR 0009): auslösen, durchsetzen, über einen Neustart halten, aufheben
-unlock() { printf '{"op":"unlock","agent_key":"%s","agent":{"client":"smoke","key":"%s"}}' "$agent_key" "$agent_key" | agent; }
-admin_json() { # control request as root on the admin socket → reply
+unlock() { # [port] → reply
+  printf '{"op":"unlock","agent_key":"%s","agent":{"client":"smoke","key":"%s"}}' "$agent_key" "$agent_key" | agent "$@"
+}
+admin_json() { # [socket] – control request as root on the admin socket → reply
   python3 -c '
 import socket, sys
-s = socket.socket(socket.AF_UNIX); s.connect("/run/finksafe/admin.sock"); s.sendall(sys.stdin.buffer.read() + b"\n")
+s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1] if len(sys.argv) > 1 else "/run/finksafe/admin.sock")
+s.sendall(sys.stdin.buffer.read() + b"\n")
 data = b""
 while b"\n" not in data:
     chunk = s.recv(65536)
     if not chunk:
         break
     data += chunk
-sys.stdout.write(data.split(b"\n")[0].decode())'
+sys.stdout.write(data.split(b"\n")[0].decode())' "$@"
 }
 stop_sentence="Not-Aus aktiv: Finksafe ist auf allen Instanzen gesperrt, bis ein Mensch ihn aufhebt."
 check "Not-Aus: vorher nicht aktiv" contains "$(cli notaus)" "Not-Aus: nicht aktiv"
@@ -240,6 +244,135 @@ check "… Eintrag ist noch da" contains "$(cli entry list)" "mock-api"
 check "… Agentenschlüssel gilt noch, Freigaben nicht" test "$(request /v2/account | field status)" = "locked"
 check "entry delete --yes" cli entry delete mock-api --yes
 check "key revoke" cli key revoke "$(cli key list | awk '{print $1}' | head -n 1)"
+
+# --- Not-Aus direkt im Tailnet (ADR 0010): zwei Broker mit gemeinsamem Sync-Ordner und ein Software-iPhone.
+# Broker A läuft mit dem Testprofil (eigene Ports 47133/47134, eigener Zustand und Admin-Socket); Broker B ist der
+# bisherige. Ohne Tailscale leitet --notaus-endpoints (nur im Testprofil) die Adresse von B auf 127.0.0.1:47125.
+socket2=/run/finksafe2/admin.sock
+cli2() { FINKSAFE_ADMIN_SOCKET="$socket2" /usr/local/bin/finksafe-cli "$@"; }
+phone() { python3 /src/Tests/e2e/soft-iphone.py "$@"; }
+page_a=http://127.0.0.1:47134
+page_b=http://127.0.0.1:47125
+install -d -m 0700 -o finksafe -g finksafe /var/lib/finksafe2 /var/lib/finksafe-sync
+install -d -m 0755 -o finksafe -g finksafe /run/finksafe2
+head -c 32 /dev/urandom >/tmp/vault-key-2
+chown finksafe:finksafe /tmp/vault-key-2
+chmod 0400 /tmp/vault-key-2
+origin_b="$(admin_json <<<'{"op":"status"}' | field remote.origin || true)"
+run_broker2() {
+  : >/tmp/broker2.log
+  setpriv --reuid=finksafe --regid=finksafe --groups="$admin_gid" --inh-caps=-all \
+    /usr/local/bin/finksafe-broker --profile e2e --run-id smoke2 --state-dir /var/lib/finksafe2 --admin-socket "$socket2" \
+    --vault-key-file /tmp/vault-key-2 --notaus-endpoints "$origin_b=$page_b" >>/tmp/broker2.log 2>&1 &
+  broker2=$!
+  for _ in $(seq 1 100); do
+    grep -q "ready, admin socket" /tmp/broker2.log && return 0
+    kill -0 "$broker2" 2>/dev/null || return 1
+    sleep 0.1
+  done
+  return 1
+}
+unlock_at() { unlock "$1" | field status; }
+wait_unlock() { # port, expected status, seconds
+  local deadline=$((SECONDS + $3))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    [ "$(unlock_at "$1" || true)" = "$2" ] && return 0
+    sleep 0.2
+  done
+  [ "$(unlock_at "$1" || true)" = "$2" ]
+}
+sync_both() { cli sync now >/dev/null && cli2 sync now >/dev/null && cli sync now >/dev/null && cli2 sync now >/dev/null; }
+post_notaus() { # body → HTTP status of B's POST /api/notaus
+  python3 -c '
+import sys, urllib.request, urllib.error
+request = urllib.request.Request(sys.argv[1] + "/api/notaus", data=sys.stdin.buffer.read(), method="POST",
+                                 headers={"Content-Type": "application/json"})
+try:
+    print(urllib.request.urlopen(request, timeout=10).status)
+except urllib.error.HTTPError as error:
+    print(error.code)' "$page_b"
+}
+
+check "Zwei Broker: Broker A (Testprofil, eigene Ports) startet" run_broker2
+check "Zwei Broker: Fernfreigabe auf A eingerichtet" cli2 remote setup --host smoke-a.tail0000.ts.net --no-serve
+check "Zwei Broker: B legt den Verbund im gemeinsamen Ordner an" cli sync create /var/lib/finksafe-sync --name "Smoke B"
+check "Zwei Broker: A bittet um Beitritt" cli2 sync join /var/lib/finksafe-sync --name "Smoke A"
+id_a="$(cli2 sync status | awk '/\(dieses\)/ {print $NF; exit}')"
+id_b="$(cli sync status | awk '/\(dieses\)/ {print $NF; exit}')"
+check "Zwei Broker: B lässt A zu" cli sync approve "$id_a"
+created="$(cli key create notaus-agent || true)"
+agent_key="$(awk '$1 ~ /^fsk_/ {print $1}' <<<"$created")"
+check "Zwei Broker: Abgleich in beide Richtungen" sync_both
+pair_url="$(admin_json "$socket2" <<<'{"op":"remote_pair"}' | field pair_url || true)"
+check "Software-iPhone koppelt sich mit A" phone pair /tmp/phone.json "$page_a" "$pair_url"
+sync_both
+check "Zwei Broker: unlock mit Agentenschlüssel geht vorher an A und B" test "$(unlock_at 47133)/$(unlock_at 47123)" = "unlocked/unlocked"
+cli lock >/dev/null
+cli2 lock >/dev/null
+shown="$(phone call /tmp/phone.json "$page_a" status || true)"
+check "iPhone-status: Not-Aus nicht aktiv, B mit Name, Plattform und Adresse" python3 -c '
+import json, sys
+notaus = json.loads(sys.argv[1])["notaus"]
+b = [i for i in notaus["instances"] if i["id"] == sys.argv[2]][0]
+assert notaus["active"] is False and b["name"] == "Smoke B" and b["platform"] == "linux" and b["origin"] == sys.argv[3]' "$shown" "$id_b" "$origin_b"
+check "notaus_lift mit dem Gerätschlüssel → wrong_key" test "$(phone call /tmp/phone.json "$page_a" notaus_lift | field error)" = "wrong_key"
+check "Software-iPhone löst den Not-Aus an A aus (Gerätschlüssel)" test \
+  "$(phone call /tmp/phone.json "$page_a" notaus | field status)" = "triggered"
+check "Direkter Weg: B weist unlock innerhalb von 5 Sekunden ab" wait_unlock 47123 emergency_stop 5
+check "… A weist unlock ab" test "$(unlock_at 47133)" = "emergency_stop"
+check "… B hat ihn über den direkten Weg übernommen" grep -q "emergency stop taken over (direct)" /tmp/broker.log
+shown="$(admin_json "$socket2" <<<'{"op":"status"}' || true)"
+check "… B steht in der Liste von A als bestätigt" python3 -c '
+import json, sys
+notaus = json.loads(sys.argv[1])["notaus"]
+assert [i for i in notaus["instances"] if i["id"] == sys.argv[2]][0]["confirmed"] is True' "$shown" "$id_b"
+shown="$(phone call /tmp/phone.json "$page_a" status || true)"
+check "iPhone-status: Not-Aus mit Zeit, Gerät, über iPhone und den Instanzen samt Stand" python3 -c '
+import json, sys
+notaus = json.loads(sys.argv[1])["notaus"]
+assert notaus["active"] is True and notaus["time"] and notaus["device_name"] == "Smoke A" and notaus["via"] == "iphone"
+assert {i["name"]: i["confirmed"] for i in notaus["instances"]} == {"Smoke A": True, "Smoke B": True}' "$shown"
+check "Audit von B: übernommen, ausgelöst laut Smoke A" contains "$(cli audit --limit 5 || true)" "Not-Aus  notaus  übernommen, ausgelöst laut Smoke A"
+audit_lines="$(wc -l </var/lib/finksafe/audit.jsonl)"
+check "POST /api/notaus ohne Tresorschlüssel des Verbunds → 403" test \
+  "$(printf '{"v":1,"key_id":"%s","box":"%s"}' "abc" "$(head -c 80 /dev/urandom | base64 -w0)" | post_notaus)" = 403
+check "POST /api/notaus mit Unsinn → 403" test "$(printf 'kein json' | post_notaus)" = 403
+check "… und nichts davon im Protokoll von B" test "$(wc -l </var/lib/finksafe/audit.jsonl)" = "$audit_lines"
+check "notaus_lift mit dem Freigabeschlüssel an A" test \
+  "$(phone call /tmp/phone.json "$page_a" notaus_lift --key approval | field status)" = "lifted"
+check "Nach dem Aufheben: B gibt wieder frei" wait_unlock 47123 unlocked 5
+check "… A gibt wieder frei" test "$(unlock_at 47133)" = "unlocked"
+cli lock >/dev/null
+cli2 lock >/dev/null
+check "iPhone löst direkt an B aus, das es nur aus dem Sync kennt" test \
+  "$(phone call /tmp/phone.json "$page_b" notaus | field status)" = "triggered"
+check "… B weist unlock ab" test "$(unlock_at 47123)" = "emergency_stop"
+check "… und hebt ihn dort mit dem Freigabeschlüssel auf" test \
+  "$(phone call /tmp/phone.json "$page_b" notaus_lift --key approval | field status)" = "lifted"
+sync_both
+check "… nach dem Abgleich sind A und B frei" test "$(unlock_at 47123)/$(unlock_at 47133)" = "unlocked/unlocked"
+cli lock >/dev/null
+cli2 lock >/dev/null
+# Third pass: B is off while A triggers; it locks on its first sync after the start.
+stop_broker
+check "B aus: iPhone löst an A aus" test "$(phone call /tmp/phone.json "$page_a" notaus | field status)" = "triggered"
+check "… A erreicht B nicht und versucht es nicht erneut" python3 -c '
+import re, sys, time
+for _ in range(80):
+    if re.search(r"sent directly: 0 of 1 instances confirmed", open("/tmp/broker2.log").read()): sys.exit(0)
+    time.sleep(0.1)
+sys.exit(1)'
+check "B startet wieder" run_broker
+check "… und sperrt beim ersten Abgleich nach dem Start" wait_unlock 47123 emergency_stop 20
+check "… übernommen aus dem Sync-Ordner" grep -q "emergency stop taken over (sync)" /tmp/broker.log
+check "Aufheben an A mit dem Freigabeschlüssel" test \
+  "$(phone call /tmp/phone.json "$page_a" notaus_lift --key approval | field status)" = "lifted"
+check "… B gibt danach wieder frei" wait_unlock 47123 unlocked 5
+check "Broker-Logs beider Broker enthalten den Agentenschlüssel nicht" test \
+  "$(cat /tmp/broker.log /tmp/broker2.log | grep -c -a -F "$agent_key" || true)" = 0
+kill "$broker2" 2>/dev/null || true
+wait "$broker2" 2>/dev/null || true
+broker2=
 
 echo "inside: $pass bestanden, $failed fehlgeschlagen"
 [ "$failed" = 0 ]

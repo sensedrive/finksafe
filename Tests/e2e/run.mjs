@@ -1799,6 +1799,50 @@ try {
     `${apiBrief(api)}, granted ${phoneGranted.map((entry) => entry.id).join(',')}`,
   );
 
+  // Not-Aus vom iPhone (ADR 0009/0010): `notaus` signs the device key, `notaus_lift` only the approval key (Face ID).
+  // `status` carries the state with every instance and its approval page; this broker is in no Verbund here.
+  api = await phoneCall(iphone, 'status');
+  record(
+    'status vom iPhone: Not-Aus nicht aktiv, mit Liste der Instanzen',
+    api.status === 200 && api.json?.notaus?.active === false && Array.isArray(api.json.notaus.instances),
+    apiBrief(api),
+  );
+  api = await phoneCall(iphone, 'notaus');
+  status = await broker.send({ op: 'status' });
+  listed = await tool(client, 'list_entries');
+  reply = await tool(client, 'request_access', { entries: [E.form], minutes: 5, reason: 'E2E Not-Aus', wait_seconds: 0 });
+  record(
+    'notaus vom iPhone (Gerätschlüssel): ausgelöst über iPhone, Freigaben beendet, list_entries emergency_stop, request_access abgewiesen',
+    api.json?.status === 'triggered' &&
+      api.json.notaus?.active === true &&
+      api.json.notaus.via === 'iphone' &&
+      status?.notaus?.active === true &&
+      status.grants?.length === 0 &&
+      listed.emergency_stop === true &&
+      reply.status === 'emergency_stop',
+    `${apiBrief(api)}, ${brief(reply)}`,
+  );
+  const stopGrant = await phoneCall(iphone, 'grant', { entries: [E.form], minutes: 5 });
+  api = await phoneCall(iphone, 'status');
+  record(
+    'Not-Aus aktiv: grant vom iPhone → emergency_stop (409); status nennt Zeit und Gerät',
+    stopGrant.status === 409 && stopGrant.json?.error === 'emergency_stop' &&
+      api.json?.notaus?.active === true && typeof api.json.notaus.time === 'string' && typeof api.json.notaus.device_name === 'string',
+    `${apiBrief(stopGrant)}, ${apiBrief(api)}`,
+  );
+  api = await phoneCall(iphone, 'notaus_lift');
+  status = await broker.send({ op: 'status' });
+  record('notaus_lift mit dem Gerätschlüssel: wrong_key (403), Not-Aus bleibt', api.status === 403 && api.json?.error === 'wrong_key' && status?.notaus?.active === true, apiBrief(api));
+  api = await phoneCall(iphone, 'notaus_lift', {}, { key: 'approval' });
+  status = await broker.send({ op: 'status' });
+  listed = await tool(client, 'list_entries');
+  record(
+    'notaus_lift mit dem Freigabeschlüssel: aufgehoben, öffnet nichts',
+    api.json?.status === 'lifted' && api.json.notaus?.active === false && status?.notaus?.active === false && status.grants?.length === 0 &&
+      listed.emergency_stop !== true && (listed.entries ?? []).every((entry) => !entry.granted),
+    apiBrief(api),
+  );
+
   // Befehle (docs/adr/0006): the agent names a command; the human confirms it exactly as it will run – once or
   // remembered on the entry – and the broker runs it with the secret injected and returns scrubbed output.
   // fs-e2e-tool (Tests/e2e/bin, on the broker's PATH) prints only length and SHA-256 of what it got; --leak prints the
@@ -2407,7 +2451,7 @@ try {
   // Decisions and enrollment on the approval page: actor app, name "Fernfreigabe …" (passkey, page, setup).
   const PAGE_ACTIONS = new Set(['approve_request', 'deny_request', 'remote_enroll']);
   // A paired iPhone: actor app, name "iPhone „<name>“"; the pairing itself as "iPhone-Kopplung".
-  const DEVICE_ACTIONS = new Set(['approve_request', 'deny_request', 'lock', 'grant', 'remote_device_delete', 'command_remember']);
+  const DEVICE_ACTIONS = new Set(['approve_request', 'deny_request', 'lock', 'grant', 'remote_device_delete', 'command_remember', 'notaus', 'notaus_lift']);
   const auditLog = (params = {}) => broker.send({ op: 'audit_log', limit: 500, ...params });
   const audit = await auditLog();
   const records = Array.isArray(audit?.records) ? audit.records : [];
@@ -2431,6 +2475,7 @@ try {
       (r.actor?.kind === 'app' && r.actor.name === 'Finksafe-App' && APP_ACTIONS.has(r.action)) ||
       (r.actor?.kind === 'app' && /^Fernfreigabe/.test(r.actor.name ?? '') && PAGE_ACTIONS.has(r.action)) ||
       (r.actor?.kind === 'app' && r.actor.name === 'iPhone-Kopplung' && r.action === 'remote_pair') ||
+      (r.actor?.kind === 'app' && r.actor.name === 'Not-Aus' && ['deny_request', 'notaus', 'notaus_lift'].includes(r.action)) ||
       (r.actor?.kind === 'app' && /^iPhone „.+“$/.test(r.actor.name ?? '') && DEVICE_ACTIONS.has(r.action)));
   const malformed = records.find((r) => !wellFormed(r));
   record(
@@ -2597,6 +2642,9 @@ try {
     ['deny_request Terminal-iPhone', (r) => byPhone(r, 'Terminal-iPhone', 'deny_request', 'denied', 'E2E-Hauptagent: Formular E2E · 5 min')],
     ['lock', (r) => byPhone(r, 'E2E-iPhone', 'lock', 'locked')],
     ['grant mit Einträgen und Dauer', (r) => byPhone(r, 'E2E-iPhone', 'grant', 'ok', phoneGrantDetail)],
+    ['notaus über iPhone', (r) => byPhone(r, 'E2E-iPhone', 'notaus', 'triggered') && /^ausgelöst laut .+ über iPhone$/.test(r.detail ?? '')],
+    ['notaus_lift über iPhone', (r) => byPhone(r, 'E2E-iPhone', 'notaus_lift', 'lifted') && /^aufgehoben laut .+ über iPhone$/.test(r.detail ?? '')],
+    ['grant im Not-Aus', (r) => byPhone(r, 'E2E-iPhone', 'grant', 'emergency_stop')],
     ['unpair als remote_device_delete', (r) => byPhone(r, 'Mein iPhone', 'remote_device_delete', 'ok', 'Mein iPhone')],
     ['App: remote_pair', (r) => byApp(r, 'remote_pair', 'ok', 'Kopplungslink erstellt')],
     ['App: remote_pair not_configured', (r) => byApp(r, 'remote_pair', 'not_configured')],

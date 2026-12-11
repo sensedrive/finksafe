@@ -435,6 +435,97 @@ final class SyncEngineTests: XCTestCase {
         XCTAssertNil(a.data.sync?.emergencyAcks[c.id].flatMap { $0.version > (a.data.sync?.emergencyVersion ?? 0) ? $0 : nil })
     }
 
+    // MARK: Not-Aus, direct way (ADR 0010)
+
+    func testDirectEmergencyMessageReachesDevicesWithoutTheFolder() throws {
+        let a = try device(), b = try device()
+        try group(a, b)
+        try syncAll([a, b])
+
+        try a.vault.setEmergency(active: true, via: "iphone", deviceName: "x")
+        let message = try XCTUnwrap(a.engine.emergencyMessage(), "a joined device seals its state")
+        let version = try XCTUnwrap(a.data.sync?.emergencyVersion, "sending gives the local change its version")
+        XCTAssertEqual(ack(a, by: a)?.version, version)
+        XCTAssertNil(message["record"], "the record travels sealed only")
+        XCTAssertNil(String(data: message.data(), encoding: .utf8)?.range(of: "iphone"))
+
+        // B takes it over without reading the folder, acknowledges, and the next sync is no second takeover.
+        let receipt = try XCTUnwrap(b.engine.receiveEmergency(message))
+        XCTAssertEqual(receipt.deviceID, b.id)
+        XCTAssertEqual(receipt.version, version)
+        XCTAssertEqual(receipt.change?.adopted, stop(a))
+        XCTAssertTrue(receipt.tookOver, "taken over: the acknowledgement must go to the folder")
+        XCTAssertEqual(stop(b)?.active, true)
+        XCTAssertEqual(ack(b, by: b)?.version, version)
+        let again = try XCTUnwrap(b.engine.receiveEmergency(message))
+        XCTAssertNil(again.change, "the same message again changes nothing")
+        XCTAssertFalse(again.tookOver, "and starts no sync run")
+        XCTAssertNil(try b.sync().emergency)
+        try a.sync()
+        XCTAssertEqual(ack(a, by: b)?.version, version)
+
+        // Lifted on A: the newer message wins, a replayed older one loses by version.
+        try a.vault.setEmergency(active: false, via: "iphone", deviceName: "x")
+        let lift = try XCTUnwrap(a.engine.emergencyMessage())
+        XCTAssertEqual(try XCTUnwrap(b.engine.receiveEmergency(lift)).change?.adopted.active, false)
+        let replay = try XCTUnwrap(b.engine.receiveEmergency(message))
+        XCTAssertNil(replay.change)
+        XCTAssertFalse(replay.tookOver)
+        XCTAssertGreaterThan(replay.version, version)
+        XCTAssertEqual(stop(b)?.active, false)
+    }
+
+    func testDirectEmergencyMessageNeedsAVaultKeyOfTheVerbund() throws {
+        let a = try device(), b = try device(), c = try device()
+        try group(a, b, c)
+        try syncAll([a, b, c])
+        try a.vault.setEmergency(active: true, via: "app", deviceName: "x")
+        let message = try XCTUnwrap(a.engine.emergencyMessage())
+
+        // A device of another Verbund (its own vault key) cannot open it.
+        let stranger = try device()
+        let otherFolder = folder.appendingPathComponent("other")
+        try FileManager.default.createDirectory(at: otherFolder, withIntermediateDirectories: true)
+        try stranger.engine.create(folder: otherFolder, deviceName: "Fremd", platform: "linux", origin: nil)
+        XCTAssertNil(stranger.engine.receiveEmergency(message))
+        XCTAssertNil(stop(stranger))
+        let lone = try device()
+        XCTAssertNil(lone.engine.receiveEmergency(message), "no Verbund, no key")
+
+        // Tampered or garbage.
+        guard case .object(var object) = message, case .string(let box)? = object["box"] else { return XCTFail("shape") }
+        var bytes = Array(Data(base64Encoded: box)!)
+        bytes[bytes.count / 2] ^= 1
+        object["box"] = .string(Data(bytes).base64EncodedString())
+        XCTAssertNil(b.engine.receiveEmergency(.object(object)))
+        XCTAssertNil(b.engine.receiveEmergency(.object(["key_id": .string("x"), "box": .string("AAAA")])))
+        XCTAssertNil(stop(b))
+
+        // A removed device still holds the old key, but that key no longer counts.
+        try syncAll([a, b, c])
+        try a.engine.remove(memberID: c.id)
+        try syncAll([a, b])
+        try c.vault.setEmergency(active: false, via: "cli", deviceName: "x")
+        let forged = try XCTUnwrap(c.engine.emergencyMessage())
+        XCTAssertNil(b.engine.receiveEmergency(forged))
+        XCTAssertEqual(stop(b)?.active, true)
+    }
+
+    func testDirectAcknowledgementsCountAsConfirmed() throws {
+        let a = try device(), b = try device()
+        try group(a, b)
+        try syncAll([a, b])
+        try a.vault.setEmergency(active: true, via: "app", deviceName: "x")
+        _ = try XCTUnwrap(a.engine.emergencyMessage())
+        let version = try XCTUnwrap(a.data.sync?.emergencyVersion)
+        func confirmed(_ direct: [String: EmergencyAck]) -> Bool? {
+            a.engine.status().emergencyInstances(stop: a.data.notaus, state: a.data.sync, direct: direct).first { $0.id == b.id }?.confirmed
+        }
+        XCTAssertEqual(confirmed([:]), false)
+        XCTAssertEqual(confirmed([b.id: EmergencyAck(version: version - 1, time: Date())]), false, "an older version is no confirmation")
+        XCTAssertEqual(confirmed([b.id: EmergencyAck(version: version, time: Date())]), true)
+    }
+
     func testEmergencyStopWithoutSyncAndOldVault() throws {
         let vault = Vault(store: MemoryStore())
         XCTAssertFalse(vault.emergencyActive)

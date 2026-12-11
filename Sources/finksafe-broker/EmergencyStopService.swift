@@ -40,8 +40,9 @@ func denyForEmergency(_ id: String) {
 private func localDeviceName() -> String { Host.current().localizedName ?? ProcessInfo.processInfo.hostName }
 
 /// Triggers (`active`) or lifts the Not-Aus as the human behind `actor`. Already in that state: nothing changes.
-func setEmergency(active: Bool, actor: JSON, started: Date = Date()) -> JSON {
-    let via = actor == appActor ? "app" : (actor["kind"] == .string("cli") ? "cli" : "")
+/// `via`: `iphone` for the paired iPhone; else derived from the actor (Mac app or finksafe-cli).
+func setEmergency(active: Bool, actor: JSON, via explicitVia: String? = nil, started: Date = Date()) -> JSON {
+    let via = explicitVia ?? (actor == appActor ? "app" : (actor["kind"] == .string("cli") ? "cli" : ""))
     let result: (state: EmergencyStop, changed: Bool)
     do {
         result = try vault.setEmergency(active: active, via: via, deviceName: localDeviceName())
@@ -67,24 +68,24 @@ func setEmergency(active: Bool, actor: JSON, started: Date = Date()) -> JSON {
     audit.append(actor: actor, action: active ? "notaus" : "notaus_lift", entry: nil,
                  detail: "\(active ? "ausgelöst" : "aufgehoben") laut \(state.deviceName) über \(state.viaLabel)",
                  result: active ? "triggered" : "lifted", durationMs: milliseconds(since: started))
-    scheduleSync(active ? "notaus" : "notaus_lift")
+    spreadEmergency(active ? "notaus" : "notaus_lift")
     return status()
 }
 
-/// A state from another device arrived with the sync (already stored in the vault).
-func adoptEmergency(_ change: EmergencyChange) {
+/// A state from another device arrived with the sync or on the direct way (already stored in the vault).
+func adoptEmergency(_ change: EmergencyChange, from source: String = "sync") {
     let state = change.adopted
     let when = iso.string(from: state.time)
     if state.active {
         emergencyLockdown()
         lastActivity.record("Not-Aus übernommen")
-        logLine("finksafe-broker", "emergency stop taken over from sync")
+        logLine("finksafe-broker", "emergency stop taken over (\(source))")
         audit.append(actor: emergencyActor, action: "notaus", entry: nil, detail: "übernommen, ausgelöst laut \(state.deviceName) um \(when)",
                      result: "adopted", durationMs: nil)
     } else if change.previous?.active == true {
         grants.lock()
         lastActivity.record("Not-Aus aufgehoben (übernommen)")
-        logLine("finksafe-broker", "emergency stop lift taken over from sync")
+        logLine("finksafe-broker", "emergency stop lift taken over (\(source))")
         audit.append(actor: emergencyActor, action: "notaus_lift", entry: nil,
                      detail: "übernommen, aufgehoben laut \(state.deviceName) um \(when)", result: "adopted", durationMs: nil)
     }
@@ -94,7 +95,7 @@ func adoptEmergency(_ change: EmergencyChange) {
 func emergencyJSON() -> JSON {
     let data = vault.snapshot()
     let stop = data.notaus
-    let instances = syncEngine.status().emergencyInstances(stop: stop, state: data.sync).map { item -> JSON in
+    let instances = syncEngine.status().emergencyInstances(stop: stop, state: data.sync, direct: directAcks.all()).map { item -> JSON in
         .object([
             "id": .string(item.id), "name": .string(item.name), "platform": .string(item.platform), "self": .bool(item.isSelf),
             "confirmed": .bool(item.confirmed), "confirmed_at": item.confirmedAt.map { .string(iso.string(from: $0)) } ?? .null,
@@ -120,4 +121,85 @@ func handleEmergency(_ op: String, actor: JSON) -> JSON? {
     case "notaus_lift": setEmergency(active: false, actor: actor)
     default: nil
     }
+}
+
+// MARK: direct way (ADR 0010)
+
+/// Acknowledgements that came back on the direct way, until the sync folder has them too (per process).
+final class DirectAcks: @unchecked Sendable {
+    private let mutex = NSLock()
+    private var acks: [String: EmergencyAck] = [:]
+
+    func record(_ deviceID: String, version: UInt64) {
+        mutex.withLock {
+            if (acks[deviceID]?.version ?? 0) < version { acks[deviceID] = EmergencyAck(version: version, time: Date()) }
+        }
+    }
+
+    func all() -> [String: EmergencyAck] { mutex.withLock { acks } }
+}
+
+let directAcks = DirectAcks()
+let directTimeout: TimeInterval = 5
+private let directTransport = HardenedHTTP(timeout: directTimeout)
+
+/// e2e/smoke only (test profile): `<origin>=<base>[,…]` sends to `<base>` instead of the origin in the device document,
+/// for instances on one machine without `tailscale serve`.
+private let directEndpoints: [String: String] = {
+    guard profile.allowsVaultDeletion, let text = option("--notaus-endpoints") else { return [:] }
+    return Dictionary(text.split(separator: ",").compactMap { pair -> (String, String)? in
+        let parts = pair.split(separator: "=", maxSplits: 1).map(String.init)
+        return parts.count == 2 ? (parts[0], parts[1]) : nil
+    }, uniquingKeysWith: { first, _ in first })
+}()
+
+/// After a change by a human on this instance: the state goes at once to every other instance with a known approval
+/// page (`POST <origin>/api/notaus`), all at the same time, at most 5 seconds each, no retry; then a sync run. States
+/// that arrived over the direct way or the sync are never passed on.
+func spreadEmergency(_ reason: String) {
+    let data = vault.snapshot()
+    let targets = syncEngine.status().emergencyInstances(stop: data.notaus, state: data.sync)
+        .filter { !$0.isSelf && $0.origin != nil }
+    guard !targets.isEmpty, let message = syncEngine.emergencyMessage() else {
+        scheduleSync(reason)
+        return
+    }
+    Task.detached {
+        let body = message.data()
+        let reached = await withTaskGroup(of: Bool.self) { group -> Int in
+            for target in targets {
+                group.addTask { await sendEmergency(body, to: target) }
+            }
+            var count = 0
+            for await ok in group where ok { count += 1 }
+            return count
+        }
+        logLine("finksafe-broker", "emergency stop sent directly: \(reached) of \(targets.count) instances confirmed")
+        scheduleSync(reason)
+    }
+}
+
+private func sendEmergency(_ body: Data, to target: EmergencyInstance) async -> Bool {
+    guard let origin = target.origin, let url = URL(string: (directEndpoints[origin] ?? origin) + "/api/notaus") else { return false }
+    var request = URLRequest(url: url, timeoutInterval: directTimeout)
+    request.httpMethod = "POST"
+    request.httpBody = body
+    request.setValue("application/json", forHTTPHeaderField: "content-type")
+    guard let response = try? await directTransport.send(request), response.status == 200,
+          let reply = JSON(data: response.body), reply["device"] == .string(target.id),
+          case .number(let number)? = reply["version"], let version = UInt64(exactly: number) else { return false }
+    directAcks.record(target.id, version: version)
+    return true
+}
+
+/// `POST /api/notaus` on the approval page: a state from another instance of the Verbund. Not openable with a vault key
+/// of the Verbund: 403 and nothing in the audit log (strangers must not fill it).
+func receiveDirectEmergency(_ body: Data) -> PageResponse {
+    guard let message = JSON(data: body), let receipt = syncEngine.receiveEmergency(message) else {
+        return .error("forbidden", status: 403)
+    }
+    if let change = receipt.change { adoptEmergency(change, from: "direct") }
+    // Taken over and acknowledged: the acknowledgement goes to the sync folder at once. A replayed older state does not.
+    if receipt.tookOver { scheduleSync("notaus_direct") }
+    return .json(["status": .string("ok"), "device": .string(receipt.deviceID), "version": .number(Double(receipt.version))])
 }

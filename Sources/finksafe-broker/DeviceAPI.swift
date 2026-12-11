@@ -7,8 +7,9 @@ import Foundation
 enum DeviceAPI {
     static let signatureHeader = "x-finksafe-signature"
     /// Actions that open access: the approval key (Face ID) must sign them.
-    static let approvalActions: Set<String> = ["approve", "grant"]
-    static let deviceActions: Set<String> = ["status", "deny", "lock", "update_token", "unpair"]
+    /// Lifting the Not-Aus counts as opening (Face ID); triggering it is a device action like `lock`.
+    static let approvalActions: Set<String> = ["approve", "grant", "notaus_lift"]
+    static let deviceActions: Set<String> = ["status", "deny", "lock", "notaus", "update_token", "unpair"]
 
     static func route(_ action: String, headers: [String: String], body: Data) async -> PageResponse {
         switch action {
@@ -129,6 +130,12 @@ enum DeviceAPI {
                          durationMs: milliseconds(since: started))
             return .json(["status": .string("locked")])
 
+        case "notaus", "notaus_lift":
+            let active = action == "notaus"
+            let reply = setEmergency(active: active, actor: approver.actor, via: "iphone", started: started)
+            guard reply["ok"] != .bool(false) else { return .error(reply["error"]?.text ?? "error", status: 409) }
+            return .json(["status": .string(active ? "triggered" : "lifted"), "notaus": emergencyJSON()])
+
         case "grant":
             guard case .array(let items)? = params["entries"], (1...50).contains(items.count),
                   case .number(let minutes)? = params["minutes"], minutes.isFinite, (1...60).contains(minutes.rounded())
@@ -213,6 +220,7 @@ enum DeviceAPI {
             "status": .string("ok"), "mac": .string(data.remote?.host ?? ""),
             "device": .object(["id": .string(device.id), "name": .string(device.name)]),
             "pending": .array(pending), "grants": .array(active), "entries": entries, "activity": .array(activity),
+            "notaus": emergencyJSON(),
         ]
     }
 }
