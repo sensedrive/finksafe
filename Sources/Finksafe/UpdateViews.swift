@@ -2,7 +2,7 @@ import AppKit
 import FinksafeUpdater
 import SwiftUI
 
-/// Compact blue pill in the sidebar footer while a newer release is known.
+/// Compact accent-coloured pill in the sidebar footer while a newer release is known.
 struct UpdatePill: View {
     @EnvironmentObject private var updates: UpdateModel
 
@@ -16,7 +16,7 @@ struct UpdatePill: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .foregroundStyle(.white)
-                    .background(Capsule().fill(Color.blue))
+                    .background(Capsule().fill(Color.accentColor))
             }
             .buttonStyle(.plain)
             .help("Details zum Update anzeigen")

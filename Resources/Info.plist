@@ -6,6 +6,10 @@
 	<string>Finksafe</string>
 	<key>CFBundleExecutable</key>
 	<string>Finksafe</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIconName</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>de.finksmart.finksafe</string>
 	<key>CFBundleName</key>
@@ -20,6 +24,8 @@
 	<string>sensedrive/finksafe</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
+	<key>NSAccentColorName</key>
+	<string>AccentColor</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSPrincipalClass</key>

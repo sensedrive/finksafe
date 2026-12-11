@@ -34,6 +34,12 @@ APP="build/Finksafe.app"
 rm -rf "$APP" build/bin
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/plugins" "$APP/Contents/Resources/toolbox" build/bin
 cp Resources/Info.plist "$APP/Contents/Info.plist"
+
+# Asset catalog (ADR 0008): AppIcon.icns and Assets.car with AccentColor. Images come from scripts/brand-icons.sh.
+xcrun actool Resources/Assets.xcassets --compile "$APP/Contents/Resources" --platform macosx \
+  --minimum-deployment-target 14.0 --app-icon AppIcon --accent-color AccentColor \
+  --output-partial-info-plist build/assetcatalog-info.plist >/dev/null
+
 cp "$BIN/Finksafe" "$BIN/finksafe-broker" "$BIN/finksafe-cli" "$APP/Contents/MacOS/"
 cp plugins/*.json "$APP/Contents/Resources/plugins/"
 cp toolbox/*.json "$APP/Contents/Resources/toolbox/"
