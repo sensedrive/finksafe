@@ -254,15 +254,24 @@ final class AppModel: ObservableObject {
     }
 
     func disableRemote() async {
-        report(await call("remote_disable"), success: "Fernfreigabe ausgeschaltet, Passkeys gelöscht.")
+        report(await call("remote_disable"), success: "Fernfreigabe ausgeschaltet, Passkeys und gekoppelte iPhones gelöscht.")
     }
 
     /// Touch ID, then `remote_enroll`. Returns the one-time enrollment link and its lifetime in seconds.
     func enrollRemote() async -> (url: String, expiresIn: Int)? {
-        guard await authenticate("iPhone für die Fernfreigabe hinzufügen") else { return nil }
-        switch await call("remote_enroll") {
+        await oneTimeLink("remote_enroll", key: "enroll_url", reason: "iPhone für die Fernfreigabe hinzufügen")
+    }
+
+    /// Touch ID, then `remote_pair`. Returns the one-time `finksafe://pair` link for the iPhone app and its lifetime.
+    func pairDevice() async -> (url: String, expiresIn: Int)? {
+        await oneTimeLink("remote_pair", key: "pair_url", reason: "iPhone mit der Finksafe-App koppeln")
+    }
+
+    private func oneTimeLink(_ op: String, key: String, reason: String) async -> (url: String, expiresIn: Int)? {
+        guard await authenticate(reason) else { return nil }
+        switch await call(op) {
         case .ok(let reply):
-            guard let url = reply["enroll_url"] as? String else {
+            guard let url = reply[key] as? String else {
                 show(brokerMessage("unknown"), .failure)
                 return nil
             }
@@ -279,6 +288,42 @@ final class AppModel: ObservableObject {
 
     func renameRemoteCredential(_ credential: RemoteCredential, to name: String) async {
         report(await call("remote_credential_rename", ["id": credential.id, "name": name]), success: "Passkey umbenannt in „\(name)“.")
+    }
+
+    /// Touch ID, then `remote_apns_save`. `keyFile` (the .p8 from Apple) is read only here and sent as `private_key`;
+    /// nil keeps the stored key. The key text is not kept anywhere in the app.
+    func saveAPNs(teamID: String, keyID: String, topic: String, keyFile: URL?) async -> Bool {
+        guard await authenticate("Einstellungen für Apple-Push sichern") else { return false }
+        var params: [String: Any] = ["team_id": teamID, "key_id": keyID, "topic": topic]
+        if let keyFile {
+            guard let key = Self.readKeyFile(keyFile) else {
+                show("Schlüsseldatei „\(keyFile.lastPathComponent)“ nicht lesbar.", .failure)
+                return false
+            }
+            params["private_key"] = key
+        }
+        return report(await call("remote_apns_save", params), success: "Apple-Push gesichert.", messages: remoteMessage)
+    }
+
+    /// A .p8 is a few hundred bytes of PEM; anything large or non-UTF-8 is not one.
+    private static func readKeyFile(_ url: URL) -> String? {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url), data.count <= 16_384 else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    func clearAPNs() async {
+        report(await call("remote_apns_clear"), success: "Apple-Push ausgeschaltet.", messages: remoteMessage)
+    }
+
+    func deleteDevice(_ device: PairedDevice) async {
+        report(await call("remote_device_delete", ["id": device.id]), success: "„\(device.name)“ entkoppelt.", messages: remoteMessage)
+    }
+
+    func renameDevice(_ device: PairedDevice, to name: String) async {
+        report(await call("remote_device_rename", ["id": device.id, "name": name]), success: "iPhone umbenannt in „\(name)“.",
+               messages: remoteMessage)
     }
 
     func testPush() async {
@@ -312,13 +357,13 @@ final class AppModel: ObservableObject {
     }
 
     @discardableResult
-    private func report(_ reply: Reply, success: String) -> Bool {
+    private func report(_ reply: Reply, success: String, messages: (String) -> String = brokerMessage) -> Bool {
         switch reply {
         case .ok:
             show(success, .success)
             return true
         case .failure(let code):
-            show(brokerMessage(code), .failure)
+            show(messages(code), .failure)
             return false
         }
     }

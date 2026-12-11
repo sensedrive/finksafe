@@ -2,13 +2,13 @@ import AppKit
 import CoreImage.CIFilterBuiltins
 import SwiftUI
 
-/// Content column: passkeys allowed to approve requests remotely, plus „iPhone hinzufügen …“.
+/// Content column: passkeys allowed to approve requests remotely, plus „Passkey hinzufügen …“.
 struct RemoteCredentialListView: View {
     @EnvironmentObject private var model: AppModel
     @State private var renaming: RemoteCredential?
     @State private var newName = ""
     @State private var deleting: RemoteCredential?
-    @State private var enrollment: Enrollment?
+    @State private var enrollment: OneTimeLink?
     @State private var working = false
 
     var body: some View {
@@ -39,19 +39,24 @@ struct RemoteCredentialListView: View {
             }
         }
         .overlay {
-            if model.status.remote == nil {
+            if let remote = model.status.remote {
+                if remote.credentials.isEmpty && remote.devices.isEmpty {
+                    ContentUnavailableView("Noch kein iPhone", systemImage: "iphone",
+                                           description: Text("Rechts „iPhone koppeln …“ für die Finksafe-App – oder hier mit „Passkey hinzufügen …“ einen Passkey für die Freigabeseite anlegen. Erst dann lässt sich eine Anfrage unterwegs freigeben."))
+                } else if remote.credentials.isEmpty {
+                    ContentUnavailableView("Keine Passkeys", systemImage: "person.badge.key",
+                                           description: Text("Passkeys braucht nur die Freigabeseite im Browser. Die gekoppelten iPhones stehen rechts unter „iPhone-App“."))
+                }
+            } else {
                 ContentUnavailableView("Nicht eingerichtet", systemImage: "iphone.slash",
-                                       description: Text("Rechts Tailscale-Adresse und ntfy eintragen und sichern."))
-            } else if model.status.remote?.credentials.isEmpty == true {
-                ContentUnavailableView("Noch kein iPhone", systemImage: "iphone",
-                                       description: Text("Mit „iPhone hinzufügen …“ einen Passkey anlegen – erst dann lässt sich eine Anfrage unterwegs freigeben."))
+                                       description: Text("Rechts die Tailscale-Adresse eintragen und sichern."))
             }
         }
         .safeAreaInset(edge: .bottom) {
             Button {
                 Task { await enroll() }
             } label: {
-                Label("iPhone hinzufügen …", systemImage: "plus").frame(maxWidth: .infinity)
+                Label("Passkey hinzufügen …", systemImage: "plus").frame(maxWidth: .infinity)
             }
             .controlSize(.large)
             .disabled(working || model.status.remote == nil || !model.brokerRunning)
@@ -78,9 +83,17 @@ struct RemoteCredentialListView: View {
             }
             Button("Abbrechen", role: .cancel) {}
         }
-        .sheet(item: $enrollment) { enrollment in
-            EnrollSheet(enrollment: enrollment) { self.enrollment = nil }
-                .environmentObject(model)
+        .sheet(item: $enrollment) { link in
+            OneTimeLinkSheet(
+                title: "Passkey hinzufügen",
+                instructions: "Scanne den Code mit der Kamera des iPhones. Die Seite öffnet sich in deinem Tailnet; dort legst du mit Face ID einen Passkey für die Fernfreigabe an. Tailscale muss auf dem iPhone aktiv sein.",
+                link: link,
+                items: { remote in remote?.credentials.map { ($0.id, $0.name) } ?? [] },
+                success: { "Passkey „\($0)“ hinzugefügt." },
+                renew: { [model] in await model.enrollRemote() },
+                onClose: { enrollment = nil }
+            )
+            .environmentObject(model)
         }
     }
 
@@ -89,47 +102,68 @@ struct RemoteCredentialListView: View {
         defer { working = false }
         let known = Set(model.status.remote?.credentials.map(\.id) ?? [])
         guard let link = await model.enrollRemote() else { return }
-        enrollment = Enrollment(url: link.url, deadline: Date().addingTimeInterval(TimeInterval(link.expiresIn)), known: known)
+        enrollment = OneTimeLink(link, known: known)
     }
 }
 
-struct Enrollment: Identifiable {
+/// One-time link for passkey enrollment or app pairing.
+struct OneTimeLink: Identifiable {
     let id = UUID()
     let url: String
     let deadline: Date
-    /// Credential ids before enrolling; a new id in the status means the iPhone finished.
+    /// Ids before the link was made; a new id in the status means the iPhone finished.
     let known: Set<String>
+
+    init(_ link: (url: String, expiresIn: Int), known: Set<String>) {
+        url = link.url
+        deadline = Date().addingTimeInterval(TimeInterval(link.expiresIn))
+        self.known = known
+    }
 }
 
-/// QR code of the one-time enrollment link; closes itself once the new passkey shows up in the status.
-struct EnrollSheet: View {
+/// QR code of a one-time link (passkey enrollment or app pairing); closes itself once the new item shows up in the status.
+struct OneTimeLinkSheet: View {
     @EnvironmentObject private var model: AppModel
+    let title: String
+    let instructions: String
+    /// Ids and names of what the iPhone adds (passkeys or devices) in a status.
+    let items: (RemoteStatus?) -> [(id: String, name: String)]
+    /// Success text for the new item's name.
+    let success: (String) -> String
+    let renew: @MainActor () async -> (url: String, expiresIn: Int)?
     let onClose: () -> Void
     @State private var url: String
     @State private var deadline: Date
     private let known: Set<String>
-    @State private var added: RemoteCredential?
+    @State private var added: String?
     @State private var copied = false
     @State private var renewing = false
 
-    init(enrollment: Enrollment, onClose: @escaping () -> Void) {
+    init(title: String, instructions: String, link: OneTimeLink,
+         items: @escaping (RemoteStatus?) -> [(id: String, name: String)], success: @escaping (String) -> String,
+         renew: @escaping @MainActor () async -> (url: String, expiresIn: Int)?, onClose: @escaping () -> Void) {
+        self.title = title
+        self.instructions = instructions
+        self.items = items
+        self.success = success
+        self.renew = renew
         self.onClose = onClose
-        _url = State(initialValue: enrollment.url)
-        _deadline = State(initialValue: enrollment.deadline)
-        known = enrollment.known
+        _url = State(initialValue: link.url)
+        _deadline = State(initialValue: link.deadline)
+        known = link.known
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label("iPhone hinzufügen", systemImage: "iphone")
+            Label(title, systemImage: "iphone")
                 .font(.title2.weight(.semibold))
             if let added {
-                Label("Passkey „\(added.name)“ hinzugefügt.", systemImage: "checkmark.circle.fill")
+                Label(success(added), systemImage: "checkmark.circle.fill")
                     .font(.title3)
                     .foregroundStyle(.green)
                     .frame(maxWidth: .infinity, minHeight: 200)
             } else {
-                Text("Scanne den Code mit der Kamera des iPhones. Die Seite öffnet sich in deinem Tailnet; dort legst du mit Face ID einen Passkey für die Fernfreigabe an. Tailscale muss auf dem iPhone aktiv sein.")
+                Text(instructions)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Spacer()
@@ -159,7 +193,7 @@ struct EnrollSheet: View {
                         HStack {
                             Label("Abgelaufen.", systemImage: "clock.badge.exclamationmark")
                                 .foregroundStyle(.orange)
-                            Button("Neuen Code erzeugen …") { Task { await renew() } }
+                            Button("Neuen Code erzeugen …") { Task { await renewLink() } }
                                 .disabled(renewing || !model.brokerRunning)
                         }
                     }
@@ -173,10 +207,10 @@ struct EnrollSheet: View {
         }
         .padding(24)
         .frame(width: 480)
-        .onChange(of: model.status.remote?.credentials) { _, credentials in
-            guard added == nil, let new = credentials?.first(where: { !known.contains($0.id) }) else { return }
-            added = new
-            model.show("Passkey „\(new.name)“ hinzugefügt.", .success)
+        .onChange(of: model.status.remote) { _, remote in
+            guard added == nil, let new = items(remote).first(where: { !known.contains($0.id) }) else { return }
+            added = new.name
+            model.show(success(new.name), .success)
             Task {
                 try? await Task.sleep(for: .seconds(1.5))
                 onClose()
@@ -184,17 +218,17 @@ struct EnrollSheet: View {
         }
     }
 
-    private func renew() async {
+    private func renewLink() async {
         renewing = true
         defer { renewing = false }
-        guard let link = await model.enrollRemote() else { return }
+        guard let link = await renew() else { return }
         url = link.url
         deadline = Date().addingTimeInterval(TimeInterval(link.expiresIn))
         copied = false
     }
 }
 
-/// Detail column: Tailscale address, forwarding, ntfy and test push. Saving needs Touch ID.
+/// Detail column: Tailscale address, forwarding, iPhone app with APNs, ntfy (optional) and test push. Saving needs Touch ID.
 struct RemoteSetupView: View {
     @EnvironmentObject private var model: AppModel
     @State private var draft = Draft(nil)
@@ -238,7 +272,7 @@ struct RemoteSetupView: View {
                 Section {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Fernfreigabe").font(.title2.weight(.semibold))
-                        Text("Bittet ein Agent über „request_access“ um Zugriff, schickt Finksafe eine Push-Nachricht ans iPhone. Der Link darin öffnet die Freigabeseite in deinem Tailnet; mit Face ID gibst du genau die angefragten Einträge für die angefragte Zeit frei – höchstens 60 Minuten.")
+                        Text("Bittet ein Agent über „request_access“ um Zugriff, meldet Finksafe das ans iPhone: per Apple-Push an die Finksafe-App, dort gibst du mit Face ID frei – oder per ntfy mit einem Link zur Freigabeseite in deinem Tailnet, dort mit dem Passkey. Freigegeben werden genau die angefragten Einträge für die angefragte Zeit – höchstens 60 Minuten.")
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                         Label(stateText, systemImage: stateSymbol)
@@ -306,12 +340,24 @@ struct RemoteSetupView: View {
                     }
                 }
 
+                if let remote {
+                    IPhoneAppSections(remote: remote)
+                }
+
                 Section {
                     TextField("ntfy-Server", text: $draft.server, prompt: Text("https://ntfy.sh"))
                     HStack {
-                        TextField("Thema", text: $draft.topic)
-                        Button("Neu erzeugen") { draft.topic = randomTopic() }
-                            .controlSize(.small)
+                        TextField("Thema", text: $draft.topic, prompt: Text("leer = ntfy aus"))
+                        if draft.topic.trimmingCharacters(in: .whitespaces).isEmpty {
+                            Text("ntfy aus").font(.caption).foregroundStyle(.secondary)
+                            Button("Einschalten") { draft.topic = randomTopic() }
+                                .controlSize(.small)
+                        } else {
+                            Button("Neu erzeugen") { draft.topic = randomTopic() }
+                                .controlSize(.small)
+                            Button("Ausschalten") { draft.topic = "" }
+                                .controlSize(.small)
+                        }
                     }
                     SecureField("Zugangstoken (optional)", text: tokenBinding, prompt: Text(tokenPrompt))
                     if remote?.ntfyTokenSet == true {
@@ -330,12 +376,12 @@ struct RemoteSetupView: View {
                         }
                     }
                 } header: {
-                    Text("Benachrichtigung (ntfy)")
+                    Text("Benachrichtigung (ntfy, optional)")
                 } footer: {
-                    Text("Das Thema wirkt wie ein Passwort: Wer es kennt, liest die Hinweise mit. Die Nachricht nennt nur den Agenten und die Anzahl der Einträge, keine Namen und keine Begründung.")
+                    Text("Leeres Thema = ntfy aus. Das Thema wirkt wie ein Passwort: Wer es kennt, liest die Hinweise mit. Die Nachricht nennt nur den Agenten und die Anzahl der Einträge, keine Namen und keine Begründung.")
                 }
 
-                if let remote {
+                if let remote, !remote.ntfyTopic.isEmpty {
                     Section("iPhone abonnieren") {
                         HStack(alignment: .top, spacing: 16) {
                             QRCodeView(text: remote.subscribeURL, size: 140)
@@ -387,26 +433,30 @@ struct RemoteSetupView: View {
         .confirmationDialog("Adresse ändern?", isPresented: $confirmHostChange) {
             Button("Ändern und Passkeys löschen", role: .destructive) { Task { await performSave() } }
         } message: {
-            Text("Die Passkeys sind an die bisherige Adresse gebunden und werden gelöscht. Danach das iPhone neu hinzufügen.")
+            Text("Die Passkeys sind an die bisherige Adresse gebunden und werden gelöscht. Danach das iPhone neu hinzufügen. Gekoppelte iPhone-Apps erreichen den Mac nur noch, wenn die Tailscale-Weiterleitung auf die neue Adresse zeigt.")
         }
         .confirmationDialog("Fernfreigabe ausschalten?", isPresented: $confirmDisable) {
             Button("Ausschalten", role: .destructive) { Task { await model.disableRemote() } }
         } message: {
-            Text("Einstellungen und alle Passkeys werden gelöscht. Die Tailscale-Weiterleitung bleibt bestehen; entfernen mit „tailscale serve --https=\(remote?.port ?? 47124) off“.")
+            Text("Einstellungen, alle Passkeys, gekoppelten iPhones und die Apple-Push-Einstellungen werden gelöscht. Die Tailscale-Weiterleitung bleibt bestehen; entfernen mit „tailscale serve --https=\(remote?.port ?? 47124) off“.")
         }
     }
 
     private var remote: RemoteStatus? { model.status.remote }
 
-    private var isReady: Bool { remote.map { !$0.credentials.isEmpty } ?? false }
+    private var isReady: Bool { remote.map { !$0.credentials.isEmpty || !$0.devices.isEmpty } ?? false }
 
     private var stateText: String {
         guard let remote else { return "Nicht eingerichtet." }
-        switch remote.credentials.count {
-        case 0: return "Noch kein iPhone – links „iPhone hinzufügen …“."
-        case 1: return "Bereit · 1 Passkey"
-        default: return "Bereit · \(remote.credentials.count) Passkeys"
+        guard isReady else { return "Noch kein iPhone – unten „iPhone koppeln …“ oder links „Passkey hinzufügen …“." }
+        var parts: [String] = []
+        if !remote.devices.isEmpty {
+            parts.append(remote.devices.count == 1 ? "1 iPhone-App" : "\(remote.devices.count) iPhone-Apps")
         }
+        if !remote.credentials.isEmpty {
+            parts.append(remote.credentials.count == 1 ? "1 Passkey" : "\(remote.credentials.count) Passkeys")
+        }
+        return "Bereit · " + parts.joined(separator: " · ")
     }
 
     private var stateSymbol: String { isReady ? "checkmark.circle.fill" : "circle.dashed" }
@@ -421,9 +471,9 @@ struct RemoteSetupView: View {
 
     private var port: Int? { Int(draft.port.trimmingCharacters(in: .whitespaces)) }
 
+    /// An empty ntfy topic is allowed: ntfy off.
     private var complete: Bool {
         !host.isEmpty && port != nil && !draft.server.trimmingCharacters(in: .whitespaces).isEmpty
-            && !draft.topic.trimmingCharacters(in: .whitespaces).isEmpty
     }
 
     private var tokenPrompt: String {

@@ -638,6 +638,13 @@ func auditAppAction(_ request: JSON, _ response: JSON, before: VaultData, starte
     case "remote_credential_delete", "remote_credential_rename":
         target = nil
         detail = before.remote?.credentials.first { $0.id == requestID }?.name ?? requestID
+    case "remote_pair":
+        detail = "Kopplungslink erstellt"
+    case "remote_apns_save":
+        detail = "Schlüssel \(request["key_id"]?.text ?? "?") (Team \(request["team_id"]?.text ?? "?"))"
+    case "remote_device_delete", "remote_device_rename":
+        target = nil
+        detail = before.remote?.devices.first { $0.id == requestID }?.name ?? requestID
     default:
         break
     }

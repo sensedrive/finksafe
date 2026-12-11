@@ -34,7 +34,7 @@ func verifyLoginPassword(_ password: String) -> Bool {
 /// Request-channel op `remote_admin` (see README „Fernfreigabe per Terminal“).
 func remoteAdmin(_ request: JSON, record: (VaultEntry?, String?, String) -> Void) async -> JSON {
     guard case .string(let action)? = request["action"],
-          ["status", "setup", "enroll", "test_push", "delete_passkey", "disable"].contains(action) else {
+          ["status", "setup", "enroll", "test_push", "delete_passkey", "disable", "pair", "apns", "delete_device"].contains(action) else {
         record(nil, "unbekannte Aktion", "invalid_request")
         return statusReply("invalid_request")
     }
@@ -49,6 +49,13 @@ func remoteAdmin(_ request: JSON, record: (VaultEntry?, String?, String) -> Void
             "passkeys": .array((settings?.credentials ?? []).map {
                 .object(["id": .string($0.id), "name": .string($0.name), "created": .string(iso.string(from: $0.created))])
             }),
+            "devices": .array((settings?.devices ?? []).map {
+                .object([
+                    "id": .string($0.id), "name": .string($0.name), "push": .bool($0.apnsToken != nil),
+                    "last_seen": $0.lastSeen.map { .string(iso.string(from: $0)) } ?? .null,
+                ])
+            }),
+            "apns": .bool(settings?.apns != nil),
             "pending_requests": .number(Double(desk.pending().count)), "admin_blocked": .bool(adminGate.blocked),
         ])
     }
@@ -112,8 +119,22 @@ func remoteAdmin(_ request: JSON, record: (VaultEntry?, String?, String) -> Void
     case "test_push":
         // Awaited here: handleRemote would block a cooperative thread (`blocking`) on this async path.
         guard let settings = vault.snapshot().remote else { return outcome(failure("not_configured")) }
-        let problem = await sendPush(settings, title: "Finksafe: Testnachricht", message: "Push-Nachrichten kommen an.", link: nil)
+        let problem = await testPush(settings)
         return outcome(problem.map { .object(["ok": .bool(false), "error": .string("push_failed"), "detail": .string($0)]) } ?? .object(["ok": .bool(true)]))
+
+    case "pair":
+        return outcome(run("remote_pair")) { reply in
+            ["pair_url": reply["pair_url"] ?? .null, "expires_in": reply["expires_in"] ?? .null]
+        }
+
+    case "apns":
+        var params: [String: JSON] = [:]
+        for key in ["team_id", "key_id", "private_key", "topic"] { if let value = request[key] { params[key] = value } }
+        return outcome(run("remote_apns_save", params))
+
+    case "delete_device":
+        guard case .string(let id)? = request["id"] else { return statusReply("invalid_request") }
+        return outcome(run("remote_device_delete", ["id": .string(id)])) { _ in remoteSummary() }
 
     case "delete_passkey":
         guard case .string(let id)? = request["id"] else { return statusReply("invalid_request") }

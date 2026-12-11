@@ -218,6 +218,10 @@ struct RemoteStatus: Hashable {
     let ntfyTokenSet: Bool
     let approvalPort: Int
     let credentials: [RemoteCredential]
+    /// Apple push settings without the key; nil = not configured.
+    let apns: APNsStatus?
+    /// iPhones paired with the Finksafe app.
+    let devices: [PairedDevice]
 
     init?(_ dict: [String: Any]) {
         guard let host = dict["host"] as? String else { return nil }
@@ -229,12 +233,56 @@ struct RemoteStatus: Hashable {
         ntfyTokenSet = dict["ntfy_token_set"] as? Bool ?? false
         approvalPort = intValue(dict["approval_port"]) ?? 47125
         credentials = (dict["credentials"] as? [[String: Any]] ?? []).compactMap(RemoteCredential.init)
+        apns = (dict["apns"] as? [String: Any]).map(APNsStatus.init)
+        devices = (dict["devices"] as? [[String: Any]] ?? []).compactMap(PairedDevice.init)
     }
 
     /// Address to subscribe to in the ntfy app.
     var subscribeURL: String {
         (ntfyServer.hasSuffix("/") ? String(ntfyServer.dropLast()) : ntfyServer) + "/" + ntfyTopic
     }
+}
+
+/// `remote.apns` of the status. The private key never leaves the broker, only `key_set`.
+struct APNsStatus: Hashable {
+    static let defaultTeamID = "VFXBBQ3LQC"
+    static let defaultTopic = "de.finksmart.finksafe.ios"
+
+    let teamID: String
+    let keyID: String
+    let topic: String
+    let keySet: Bool
+
+    init(_ dict: [String: Any]) {
+        teamID = dict["team_id"] as? String ?? ""
+        keyID = dict["key_id"] as? String ?? ""
+        topic = dict["topic"] as? String ?? Self.defaultTopic
+        keySet = dict["key_set"] as? Bool ?? false
+    }
+}
+
+/// iPhone paired with the Finksafe app (`remote.devices`).
+struct PairedDevice: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let created: Date?
+    let lastSeen: Date?
+    /// The device sent an APNs token.
+    let push: Bool
+    /// "sandbox" | "production"
+    let environment: String
+
+    init?(_ dict: [String: Any]) {
+        guard let id = dict["id"] as? String else { return nil }
+        self.id = id
+        name = dict["name"] as? String ?? "iPhone"
+        created = (dict["created"] as? String).flatMap(parseDate)
+        lastSeen = (dict["last_seen"] as? String).flatMap(parseDate)
+        push = dict["push"] as? Bool ?? false
+        environment = dict["environment"] as? String ?? "production"
+    }
+
+    var environmentLabel: String { environment == "sandbox" ? "Sandbox" : "Produktion" }
 }
 
 struct PendingRequest: Identifiable, Hashable {
@@ -285,6 +333,14 @@ func formatDate(_ date: Date?) -> String {
     return date.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened).locale(Locale(identifier: "de_DE")))
 }
 
+/// "vor 5 Minuten", "jetzt" …
+func formatRelative(_ date: Date, now: Date = Date()) -> String {
+    let formatter = RelativeDateTimeFormatter()
+    formatter.locale = Locale(identifier: "de_DE")
+    formatter.dateTimeStyle = .named
+    return formatter.localizedString(for: min(date, now), relativeTo: now)
+}
+
 /// German text for a broker error or result code.
 func brokerMessage(_ code: String) -> String {
     switch code {
@@ -298,8 +354,13 @@ func brokerMessage(_ code: String) -> String {
     case "invalid_name": return "Name ungültig."
     case "invalid_host": return "Tailscale-Adresse ungültig – erwartet wird ein Name wie „mac.tailnet.ts.net“."
     case "invalid_port": return "Port ungültig – erlaubt sind 1 bis 65535."
+    case "invalid_ntfy_topic": return "ntfy-Thema ungültig – 8 bis 64 Zeichen aus Buchstaben, Ziffern, „-“ und „_“, oder leer für „ntfy aus“."
+    case "invalid_team_id": return "Team-ID ungültig – 10 Zeichen aus Großbuchstaben und Ziffern."
+    case "invalid_key_id": return "Schlüssel-ID ungültig – 10 Zeichen aus Großbuchstaben und Ziffern."
+    case "invalid_apns_key": return "APNs-Schlüssel ungültig – erwartet wird die .p8-Datei von Apple (EC P-256)."
+    case "invalid_topic": return "Topic ungültig – erwartet wird die Bundle-ID der App, z. B. „de.finksmart.finksafe.ios“."
+    case "unknown_device": return "iPhone nicht gefunden – die Kopplung besteht nicht mehr."
     case "invalid_ntfy_server": return "ntfy-Server ungültig – erwartet wird eine https://-Adresse."
-    case "invalid_ntfy_topic": return "ntfy-Thema ungültig – 8 bis 64 Zeichen aus Buchstaben, Ziffern, „-“ und „_“."
     case "not_pending": return "Die Anfrage ist nicht mehr offen – schon entschieden oder abgelaufen."
     case "push_failed": return "Testnachricht fehlgeschlagen."
     case "unknown_credential": return "Passkey nicht gefunden."

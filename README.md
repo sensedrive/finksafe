@@ -150,7 +150,7 @@ Einrichten in der App unter „Fernfreigabe“:
    auf allen Adressen lauscht). Die Freigabeseite ist damit nur im eigenen Tailnet erreichbar.
 2. **ntfy:** Server (Standard `https://ntfy.sh`), zufälliges Thema, optional Zugangstoken; in der ntfy-App auf dem
    iPhone das Thema abonnieren, „Testnachricht senden“.
-3. **Passkey:** „iPhone hinzufügen …“ (Touch ID) zeigt einen QR-Code; auf dem iPhone öffnen und mit Face ID einen
+3. **Passkey:** „Passkey hinzufügen …“ (Touch ID) zeigt einen QR-Code; auf dem iPhone öffnen und mit Face ID einen
    Passkey anlegen. Der Link gilt 10 Minuten und einmal.
 
 Regeln: Eine Anfrage nennt Einträge (1–20) und Minuten (≤ 60) und gilt 5 Minuten; höchstens 3 offene Anfragen. Die
@@ -179,7 +179,28 @@ finksafe-cli remote enroll       # Link + QR-Code: auf dem iPhone öffnen, „Pa
 finksafe-cli remote status       # ohne Passwort: eingerichtet?, Passkeys, offene Anfragen
 ```
 
-Weitere Befehle: `remote delete-passkey <id>`, `remote disable`, Optionen siehe `finksafe-cli --help`.
+Weitere Befehle: `remote delete-passkey <id>`, `remote pair`, `remote apns …`, `remote delete-device <id>`,
+`remote disable`, Optionen siehe `finksafe-cli --help`.
+
+### iPhone-App
+
+Die Finksafe-App fürs iPhone (`ios/`, SwiftUI, iOS 17+, per TestFlight) ersetzt ntfy und die Freigabeseite, wenn
+du willst – beides bleibt als Weg ohne App:
+- Push direkt von Apple (APNs, vom Mac gesendet), „Freigeben“ und „Ablehnen“ direkt in der Mitteilung;
+- offene Anfragen, laufende Freigaben mit Restzeit, alle Einträge, letzte Aktivität;
+- „Alles sperren“ und Einträge selbst freigeben (5–60 Minuten).
+
+Sicherheit: Beim Koppeln (QR-Code vom Mac, erzeugt nach Touch ID bzw. macOS-Passwort, 10 Minuten, einmal) legt das
+iPhone zwei Schlüssel im Secure Enclave an. Der **Geräteschlüssel** signiert Lesen, Ablehnen, Sperren; der
+**Freigabeschlüssel** ist nur mit Face ID nutzbar und signiert Freigeben. Jeder Aufruf ist über den genauen Inhalt und
+eine einmalige Challenge des Macs signiert; eine Freigabe mit dem Geräteschlüssel lehnt der Mac ab (`wrong_key`). Die
+Push-Nachricht nennt nur Agent, Anzahl und Dauer, keine Eintragsnamen. Der Mac speichert nur die öffentlichen
+Schlüssel; der APNs-Schlüssel (.p8) liegt im Tresor.
+
+Einrichten (einmalig, `make ios-setup` führt durch): APNs-Schlüssel im Apple-Developer-Portal anlegen und mit
+`finksafe-cli remote apns --team-id … --key-id … --key-file AuthKey_….p8` (oder in der App unter „Apple-Push“)
+hinterlegen, App-Eintrag in App Store Connect, `make testflight`, TestFlight auf dem iPhone, dann in der App „Mit Mac
+koppeln“ und am Mac „iPhone koppeln …“ bzw. `finksafe-cli remote pair`.
 
 ## Audit-Log
 

@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { isoBase64URL, isoCBOR } from '@simplewebauthn/server/helpers';
+import { apnsJwt, startApnsMock } from './apns-mock.mjs';
 import { base32Encode, startMockSites, totp } from './mock-sites.mjs';
 import { startNtfyMock } from './ntfy-mock.mjs';
 
@@ -23,6 +24,10 @@ const mocks = await startMockSites({
   bearer: { port: PORTS.bearer, readWriteToken: S.rw, readOnlyToken: S.ro },
 });
 const ntfy = await startNtfyMock({ port: 47145, logFile });
+// The test .p8: P-256 key pair, private key as PKCS#8 PEM like Apple's AuthKey_<id>.p8.
+const apnsKeys = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+const p8 = apnsKeys.privateKey.export({ type: 'pkcs8', format: 'pem' });
+const apns = await startApnsMock({ port: 47146, logFile, publicKey: apnsKeys.publicKey });
 
 let failures = 0;
 const check = (name, ok, detail = '') => {
@@ -217,13 +222,73 @@ try {
   check('ntfy: Prüfendpunkt leeren', (await call(N, 'DELETE', '/_e2e/pushes')).status === 200 && ntfy.pushes.length === 0);
   check('ntfy: andere Pfade 404', (await call(N, 'GET', '/finksafe-smoke01/json')).status === 404);
 
+  // APNs: provider token verified against the test .p8, headers and payload recorded, gone tokens 410
+  const A = 47146;
+  const deviceToken = crypto.randomBytes(32).toString('hex');
+  const providerToken = apnsJwt({ privateKey: crypto.createPrivateKey(p8), keyId: 'SMOKEKEY01', teamId: 'ABCDE12345' });
+  const apnsHeaders = (token = providerToken) => ({
+    authorization: `bearer ${token}`,
+    'apns-topic': 'de.finksmart.finksafe.ios',
+    'apns-push-type': 'alert',
+    'apns-priority': '10',
+    'apns-expiration': String(Math.floor(Date.now() / 1000) + 300),
+  });
+  const alert = { aps: { alert: { title: 'Finksafe: Testnachricht', body: 'Push-Nachrichten kommen an.' }, sound: 'default' } };
+  const pushed = await call(A, 'POST', `/3/device/${deviceToken}`, { json: alert, headers: apnsHeaders() });
+  const first = apns.pushes[0];
+  check(
+    'apns: Push mit gültigem JWT 200, Token, Header, Payload und JWT-Angaben aufgezeichnet',
+    pushed.status === 200 &&
+      Boolean(pushed.headers.get('apns-id')) &&
+      first?.token === deviceToken &&
+      first.topic === 'de.finksmart.finksafe.ios' &&
+      first.push_type === 'alert' &&
+      first.priority === '10' &&
+      Number(first.expiration) > Date.now() / 1000 &&
+      first.content_type === 'application/json' &&
+      first.body?.aps?.alert?.title === 'Finksafe: Testnachricht' &&
+      first.jwt.valid === true &&
+      first.jwt.kid === 'SMOKEKEY01' &&
+      first.jwt.iss === 'ABCDE12345',
+    JSON.stringify(first?.jwt),
+  );
+  const otherKey = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey;
+  const forged = apnsJwt({ privateKey: otherKey, keyId: 'SMOKEKEY01', teamId: 'ABCDE12345' });
+  let answer = await call(A, 'POST', `/3/device/${deviceToken}`, { json: alert, headers: apnsHeaders(forged) });
+  check('apns: JWT eines fremden Schlüssels → 403 InvalidProviderToken', answer.status === 403 && answer.body.reason === 'InvalidProviderToken' && apns.pushes.at(-1).jwt.error === 'signature');
+  const [head, claims, signature] = providerToken.split('.');
+  const der = crypto.sign('sha256', Buffer.from(`${head}.${claims}`), crypto.createPrivateKey(p8)).toString('base64url');
+  answer = await call(A, 'POST', `/3/device/${deviceToken}`, { json: alert, headers: apnsHeaders(`${head}.${claims}.${der}`) });
+  check('apns: DER- statt r||s-Signatur → 403', answer.status === 403 && signature.length === 86);
+  const stale = apnsJwt({ privateKey: crypto.createPrivateKey(p8), keyId: 'SMOKEKEY01', teamId: 'ABCDE12345', issuedAt: Math.floor(Date.now() / 1000) - 7200 });
+  answer = await call(A, 'POST', `/3/device/${deviceToken}`, { json: alert, headers: apnsHeaders(stale) });
+  check('apns: JWT älter als eine Stunde → 403', answer.status === 403 && apns.pushes.at(-1).jwt.error === 'iat');
+  answer = await call(A, 'POST', `/3/device/${deviceToken}`, { json: alert, headers: { authorization: `bearer ${providerToken}` } });
+  check('apns: ohne apns-topic → 400 MissingTopic', answer.status === 400 && answer.body.reason === 'MissingTopic');
+  answer = await call(A, 'POST', `/3/device/gone${deviceToken.slice(4)}`, { json: alert, headers: apnsHeaders() });
+  check('apns: Token „gone…“ → 410 Unregistered', answer.status === 410 && answer.body.reason === 'Unregistered');
+  apns.markGone(deviceToken);
+  answer = await call(A, 'POST', `/3/device/${deviceToken}`, { json: alert, headers: apnsHeaders() });
+  check('apns: markGone(token) → 410 Unregistered', answer.status === 410 && answer.body.reason === 'Unregistered');
+  const inspectedApns = await call(A, 'GET', '/_e2e/pushes');
+  check(
+    'apns: Prüfendpunkt liefert alle Pushes mit Status',
+    inspectedApns.status === 200 && inspectedApns.body.map((push) => push.status).join() === '200,403,403,403,400,410,410',
+    inspectedApns.body.map?.((push) => push.status).join(),
+  );
+  check('apns: Prüfendpunkt leeren', (await call(A, 'DELETE', '/_e2e/pushes')).status === 200 && apns.pushes.length === 0);
+  check(
+    'apns: GET auf Gerätepfad 405, andere Pfade 404',
+    (await call(A, 'GET', `/3/device/${deviceToken}`)).status === 405 && (await call(A, 'POST', '/3/other', { json: alert })).status === 404,
+  );
+
   const log = fs.readFileSync(logFile, 'utf8');
-  const secrets = [...Object.values(S), ...Object.values(seeds), ...mocks.issuedSecrets()];
+  const secrets = [...Object.values(S), ...Object.values(seeds), ...mocks.issuedSecrets(), providerToken, deviceToken, ...p8.split('\n').filter((line) => line && !line.startsWith('-----'))];
   check('Mock-Log ohne Geheimnisse und Bodies', log.length > 0 && secrets.every((secret) => !log.includes(secret)) && !log.includes('Geändert'));
 } catch (error) {
   check('Ablauf ohne Ausnahme', false, error.stack);
 } finally {
-  await Promise.all([mocks.close(), ntfy.close()]);
+  await Promise.all([mocks.close(), ntfy.close(), apns.close()]);
 }
 console.log(failures ? `${failures} Fehler` : 'Alle Mocks ok');
 process.exit(failures ? 1 : 0);

@@ -27,3 +27,5 @@ jobs:
         run: node --check mcp/finksafe-mcp.mjs && node --check docker/gateway.mjs && node --check docker/agent-check.mjs && node --check Tests/e2e/run.mjs && node --check Tests/e2e/mock-sites.mjs
       - name: Mock sites
         run: npm run e2e:mocks
+      - name: iPhone app (Simulator build)
+        run: brew install xcodegen && make ios

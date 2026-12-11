@@ -1,10 +1,14 @@
 import Foundation
 
-/// Pending Fernfreigabe requests, their WebAuthn challenges and the passkey enrollment token.
+/// Pending Fernfreigabe requests, their WebAuthn challenges, the passkey enrollment token,
+/// the iPhone pairing token and per-device call challenges.
 /// In memory only: a broker restart forgets everything.
 public final class ApprovalDesk: @unchecked Sendable {
     public static let requestLifetime: Double = 300
     public static let enrollmentLifetime: Double = 600
+    public static let pairingLifetime: Double = 600
+    public static let deviceChallengeLifetime: Double = 120
+    public static let maxDeviceChallenges = 5
     public static let maxPending = 3
     /// How long resolved and expired requests stay readable.
     static let retention: Double = 600
@@ -28,6 +32,11 @@ public final class ApprovalDesk: @unchecked Sendable {
         var challenge: String?
     }
 
+    private struct Expiring {
+        let value: String
+        let expiresAt: Double
+    }
+
     private let clock: MonotonicClock
     private let mutex = NSLock()
     private var requests: [String: Request] = [:]
@@ -36,6 +45,8 @@ public final class ApprovalDesk: @unchecked Sendable {
     private var endedAt: [String: Double] = [:]      // resolution or expiry time
     private var unreported: [Request] = []           // expired but not yet returned by tick()
     private var enrollment: Enrollment?
+    private var pairing: Expiring?
+    private var deviceChallenges: [String: [Expiring]] = [:]   // device id → open challenges, oldest first
 
     public init(clock: MonotonicClock) {
         self.clock = clock
@@ -160,6 +171,57 @@ public final class ApprovalDesk: @unchecked Sendable {
             guard validEnrollmentLocked(token), let challenge = enrollment?.challenge else { return nil }
             enrollment = nil
             return challenge
+        }
+    }
+
+    // MARK: iPhone pairing (one token at a time)
+
+    /// Opens a new pairing token, replacing the old one.
+    public func openPairing() -> (token: String, expiresIn: Double) {
+        let token = SecureRandom.token()
+        mutex.withLock {
+            pairing = Expiring(value: token, expiresAt: clock.now() + Self.pairingLifetime)
+        }
+        return (token, Self.pairingLifetime)
+    }
+
+    /// Valid token → true and consumed.
+    public func consumePairing(_ token: String) -> Bool {
+        mutex.withLock {
+            guard let current = pairing else { return false }
+            guard clock.now() < current.expiresAt else {
+                pairing = nil
+                return false
+            }
+            guard Self.constantTimeEqual(current.value, token) else { return false }
+            pairing = nil
+            return true
+        }
+    }
+
+    // MARK: device call challenges
+
+    /// Fresh single-use challenge for a device; at most `maxDeviceChallenges` open, the oldest is dropped.
+    public func deviceChallenge(for device: String) -> String {
+        let challenge = WebAuthn.randomChallenge()
+        mutex.withLock {
+            let now = clock.now()
+            var open = deviceChallenges[device, default: []].filter { now < $0.expiresAt }
+            open.append(Expiring(value: challenge, expiresAt: now + Self.deviceChallengeLifetime))
+            deviceChallenges[device] = Array(open.suffix(Self.maxDeviceChallenges))
+        }
+        return challenge
+    }
+
+    /// Valid open challenge of this device → true and consumed.
+    public func takeDeviceChallenge(_ challenge: String, device: String) -> Bool {
+        mutex.withLock {
+            let now = clock.now()
+            var open = deviceChallenges[device, default: []].filter { now < $0.expiresAt }
+            let index = open.firstIndex { Self.constantTimeEqual($0.value, challenge) }
+            if let index { open.remove(at: index) }
+            deviceChallenges[device] = open.isEmpty ? nil : open
+            return index != nil
         }
     }
 

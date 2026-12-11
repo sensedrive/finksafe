@@ -29,6 +29,8 @@ public struct RemoteSettings: Codable, Sendable, Equatable {
     public var ntfyTopic: String
     public var ntfyToken: String?    // secret, never in status
     public var credentials: [RemoteCredential]
+    public var devices: [RemoteDevice]   // paired iPhones
+    public var apns: APNsSettings?       // nil = no Apple push
 
     public var origin: String { port == 443 ? "https://\(host)" : "https://\(host):\(port)" }
     public var rpID: String { host }
@@ -40,14 +42,34 @@ public struct RemoteSettings: Codable, Sendable, Equatable {
         self.ntfyTopic = ntfyTopic
         self.ntfyToken = ntfyToken
         self.credentials = credentials
+        self.devices = []
+        self.apns = nil
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case host, port, ntfyServer, ntfyTopic, ntfyToken, credentials, devices, apns
+    }
+
+    /// Vaults written before the iPhone app have no devices and no apns.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        host = try container.decode(String.self, forKey: .host)
+        port = try container.decode(Int.self, forKey: .port)
+        ntfyServer = try container.decode(String.self, forKey: .ntfyServer)
+        ntfyTopic = try container.decode(String.self, forKey: .ntfyTopic)
+        ntfyToken = try container.decodeIfPresent(String.self, forKey: .ntfyToken)
+        credentials = try container.decode([RemoteCredential].self, forKey: .credentials)
+        devices = try container.decodeIfPresent([RemoteDevice].self, forKey: .devices) ?? []
+        apns = try container.decodeIfPresent(APNsSettings.self, forKey: .apns)
     }
 
     /// nil if valid, else "invalid_host", "invalid_port", "invalid_ntfy_server" or "invalid_ntfy_topic".
+    /// An empty topic switches ntfy off.
     public func validationError() -> String? {
         if !Self.isValidHost(host) { return "invalid_host" }
         if !(1...65_535).contains(port) { return "invalid_port" }
         if !Self.isValidNtfyServer(ntfyServer) { return "invalid_ntfy_server" }
-        if !Self.isValidTopic(ntfyTopic) { return "invalid_ntfy_topic" }
+        if !ntfyTopic.isEmpty && !Self.isValidTopic(ntfyTopic) { return "invalid_ntfy_topic" }
         return nil
     }
 

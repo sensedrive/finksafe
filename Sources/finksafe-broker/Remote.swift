@@ -8,12 +8,14 @@ let pushTransport = HardenedHTTP(timeout: 10)
 
 enum Approver {
     case passkey(String)   // credential name
+    case device(String)    // paired iPhone (approval key, Face ID)
     case page              // denial on the approval page (saying no needs no passkey)
     case app
 
     var actor: JSON {
         switch self {
         case .passkey(let name): .object(["kind": .string("app"), "name": .string("Fernfreigabe (Passkey „\(name)“)")])
+        case .device(let name): .object(["kind": .string("app"), "name": .string("iPhone „\(name)“")])
         case .page: .object(["kind": .string("app"), "name": .string("Fernfreigabe (Seite)")])
         case .app: appActor
         }
@@ -22,6 +24,7 @@ enum Approver {
     var grantSource: String {
         switch self {
         case .passkey(let name): "Fernfreigabe (Passkey „\(name)“)"
+        case .device(let name): "iPhone „\(name)“"
         case .page: "Fernfreigabe"
         case .app: "Touch ID (Anfrage)"
         }
@@ -66,7 +69,7 @@ func requestAccess(_ request: JSON, actor: JSON, record: (VaultEntry?, String?, 
     }
 
     let data = vault.snapshot()
-    guard let settings = data.remote, !settings.credentials.isEmpty else {
+    guard let settings = data.remote, !settings.credentials.isEmpty || !settings.devices.isEmpty else {
         record(nil, nil, "not_configured")
         return statusReply("not_configured")
     }
@@ -189,9 +192,12 @@ func sendPush(_ settings: RemoteSettings, title: String, message: String, link: 
 func pushRequest(_ request: ApprovalDesk.Request, settings: RemoteSettings) async {
     let count = request.entries.count
     let message = "\(agentName(request)) möchte \(count == 1 ? "1 Eintrag" : "\(count) Einträge") für \(minutes(request)) Minuten."
-    if let problem = await sendPush(settings, title: "Finksafe: Freigabe angefragt", message: message, link: "\(settings.origin)/r/\(request.id)") {
+    if !settings.ntfyTopic.isEmpty,
+       let problem = await sendPush(settings, title: "Finksafe: Freigabe angefragt", message: message, link: "\(settings.origin)/r/\(request.id)") {
         logLine("finksafe-broker", "push failed: \(problem)")
     }
+    let payload = APNs.requestPayload(requestID: request.id, agent: agentName(request), entryCount: count, minutes: minutes(request))
+    _ = await apnsSender.broadcast(payload, settings: settings)
 }
 
 // MARK: control channel
@@ -206,6 +212,18 @@ func remoteStatus() -> [String: JSON] {
             "approval_port": .number(Double(profile.approvalPort)),
             "credentials": .array(settings.credentials.map {
                 .object(["id": .string($0.id), "name": .string($0.name), "created": .string(iso.string(from: $0.created))])
+            }),
+            "apns": settings.apns.map { apns in
+                .object([
+                    "team_id": .string(apns.teamID), "key_id": .string(apns.keyID), "topic": .string(apns.topic), "key_set": .bool(true),
+                ])
+            } ?? .null,
+            "devices": .array(settings.devices.map { device in
+                .object([
+                    "id": .string(device.id), "name": .string(device.name), "created": .string(iso.string(from: device.created)),
+                    "last_seen": device.lastSeen.map { .string(iso.string(from: $0)) } ?? .null,
+                    "push": .bool(device.apnsToken != nil), "environment": .string(device.apnsEnvironment),
+                ])
             }),
         ])
     } ?? .null
@@ -242,10 +260,13 @@ func handleRemote(_ op: String, _ request: JSON) -> JSON? {
         case .null?: nil
         default: current?.ntfyToken
         }
-        let settings = RemoteSettings(
+        var settings = RemoteSettings(
             host: host, port: port, ntfyServer: server, ntfyTopic: (text("ntfy_topic") ?? "").trimmingCharacters(in: .whitespaces),
             ntfyToken: token, credentials: current?.host == host ? current?.credentials ?? [] : []
         )
+        // Paired iPhones and APNs settings survive address changes (their keys are not bound to the host).
+        settings.devices = current?.devices ?? []
+        settings.apns = current?.apns
         if let problem = settings.validationError() { return failure(problem) }
         do {
             try vault.mutate { $0.remote = settings }
@@ -298,9 +319,39 @@ func handleRemote(_ op: String, _ request: JSON) -> JSON? {
 
     case "remote_test_push":
         guard let settings = vault.snapshot().remote else { return failure("not_configured") }
-        let problem = blocking { await sendPush(settings, title: "Finksafe: Testnachricht", message: "Push-Nachrichten kommen an.", link: nil) }
-        if let problem { return .object(["ok": .bool(false), "error": .string("push_failed"), "detail": .string(problem)]) }
+        if let problem = blocking({ await testPush(settings) }) {
+            return .object(["ok": .bool(false), "error": .string("push_failed"), "detail": .string(problem)])
+        }
         return status(adding: ["push": .string("sent")])
+
+    case "remote_apns_save":
+        guard let current = vault.snapshot().remote else { return failure("not_configured") }
+        let key = text("private_key") ?? current.apns?.privateKey ?? ""
+        let apns = APNsSettings(
+            teamID: (text("team_id") ?? "").trimmingCharacters(in: .whitespaces).uppercased(),
+            keyID: (text("key_id") ?? "").trimmingCharacters(in: .whitespaces).uppercased(),
+            privateKey: key.trimmingCharacters(in: .whitespacesAndNewlines),
+            topic: (text("topic") ?? APNsSettings.defaultTopic).trimmingCharacters(in: .whitespaces)
+        )
+        if let problem = apns.validationError() { return failure(problem) }
+        return mutateRemote { $0.apns = apns }
+
+    case "remote_apns_clear":
+        return mutateRemote { $0.apns = nil }
+
+    case "remote_pair":
+        guard let settings = vault.snapshot().remote else { return failure("not_configured") }
+        let pairing = desk.openPairing()
+        return status(adding: ["pair_url": .string(pairURL(settings, token: pairing.token)), "expires_in": .number(pairing.expiresIn)])
+
+    case "remote_device_delete", "remote_device_rename":
+        guard let id = text("id") else { return failure("bad_request") }
+        let name = text("name").map(cleanLabel)
+        if op == "remote_device_rename", (name ?? "").isEmpty { return failure("invalid_name") }
+        return mutateRemote { settings in
+            guard let index = settings.devices.firstIndex(where: { $0.id == id }) else { throw VaultFailure("unknown_device") }
+            if op == "remote_device_rename", let name { settings.devices[index].name = name } else { settings.devices.remove(at: index) }
+        }
 
     case "approve_request", "deny_request":
         guard let id = text("id") else { return failure("bad_request") }
@@ -313,6 +364,48 @@ func handleRemote(_ op: String, _ request: JSON) -> JSON? {
     default:
         return nil
     }
+}
+
+/// Changes the remote settings in the vault; full status on success.
+func mutateRemote(_ change: (inout RemoteSettings) throws -> Void) -> JSON {
+    do {
+        try vault.mutate { data in
+            guard var settings = data.remote else { throw VaultFailure("not_configured") }
+            try change(&settings)
+            data.remote = settings
+        }
+        return status()
+    } catch let problem as VaultFailure {
+        return failure(problem.code)
+    } catch {
+        return failure("keychain_failed")
+    }
+}
+
+/// `finksafe://pair?o=<origin>&t=<token>`, opened by the iPhone app (QR code or link).
+func pairURL(_ settings: RemoteSettings, token: String) -> String {
+    let origin = settings.origin.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? settings.origin
+    return "finksafe://pair?o=\(origin)&t=\(token)"
+}
+
+/// Test message on every configured channel; nil if at least one delivered, else the first problem.
+func testPush(_ settings: RemoteSettings) async -> String? {
+    var delivered = 0
+    var problems: [String] = []
+    if !settings.ntfyTopic.isEmpty {
+        if let problem = await sendPush(settings, title: "Finksafe: Testnachricht", message: "Push-Nachrichten kommen an.", link: nil) {
+            problems.append("ntfy: \(problem)")
+        } else {
+            delivered += 1
+        }
+    }
+    if settings.apns != nil {
+        let result = await apnsSender.broadcast(APNs.testPayload(), settings: settings)
+        delivered += result.sent
+        if let problem = result.problem { problems.append("APNs: \(problem)") }
+    }
+    if delivered > 0 { return nil }
+    return problems.first ?? "kein Kanal eingerichtet"
 }
 
 /// Labels for passkeys: printable, trimmed, at most 40 characters.

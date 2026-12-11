@@ -5,3 +5,7 @@ node_modules/
 .env.agent
 sandbox-workspace/
 .swiftpm/
+
+# iPhone app (generated project, build output)
+ios/Finksafe.xcodeproj/
+ios/build/

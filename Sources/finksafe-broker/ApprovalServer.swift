@@ -145,6 +145,7 @@ enum ApprovalServer {
             guard headers["content-type"]?.lowercased().hasPrefix("application/json") == true else { return .error("unsupported_media_type", status: 415) }
         }
         switch (method, parts.count, parts.first) {
+        case ("POST", 2, "api"): return await DeviceAPI.route(parts[1], headers: headers, body: body)
         case ("GET", 2, "r"): return requestPage(parts[1])
         case ("POST", 3, "r"): return await requestAction(parts[1], parts[2], body: body, settings: settings)
         case ("GET", 2, "enroll"): return enrollPage(parts[1])

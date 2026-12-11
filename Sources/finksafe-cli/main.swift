@@ -16,6 +16,9 @@ nächsten Start der App gesperrt. Gib das Passwort nur in einem eigenen Terminal
   finksafe-cli remote enroll                Link + QR-Code, um einen Passkey anzulegen (10 Minuten, einmal)
   finksafe-cli remote test-push
   finksafe-cli remote delete-passkey <id>
+  finksafe-cli remote pair                  QR-Code, um die iPhone-App zu koppeln (10 Minuten, einmal)
+  finksafe-cli remote apns --team-id T --key-id K --key-file AuthKey_K.p8 [--topic de.finksmart.finksafe.ios]
+  finksafe-cli remote delete-device <id>
   finksafe-cli remote disable
 
   --password-stdin   Passwort (und ggf. ntfy-Token) zeilenweise von stdin statt vom Terminal
@@ -144,6 +147,11 @@ func message(for code: String, detail: String?) -> String {
     case "not_configured": "Fernfreigabe ist nicht eingerichtet – zuerst: finksafe-cli remote setup"
     case "push_failed": "Push fehlgeschlagen\(detail.map { " (\($0))" } ?? "")."
     case "vault_unreadable": "Tresor nicht lesbar – am Mac „Tresor freigeben …“."
+    case "invalid_team_id": "Ungültige Team-ID (10 Zeichen, A–Z und 0–9)."
+    case "invalid_key_id": "Ungültige Key-ID (10 Zeichen, A–Z und 0–9)."
+    case "invalid_apns_key": "Die .p8-Datei ist kein gültiger APNs-Schlüssel."
+    case "invalid_topic": "Ungültiges Topic (Bundle-ID der iPhone-App)."
+    case "unknown_device": "Unbekanntes Gerät – die id zeigt finksafe-cli remote status."
     default: "Fehler: \(code)"
     }
 }
@@ -219,6 +227,11 @@ case "status":
     let passkeys = answer["passkeys"] as? [[String: Any]] ?? []
     print("  Passkeys: \(passkeys.isEmpty ? "keine – finksafe-cli remote enroll" : "")")
     for key in passkeys { print("    \(key["name"] as? String ?? "?")  (seit \(key["created"] as? String ?? "?"), id \(key["id"] as? String ?? "?"))") }
+    let devices = answer["devices"] as? [[String: Any]] ?? []
+    print("  iPhone-App: \(devices.isEmpty ? "nicht gekoppelt – finksafe-cli remote pair" : "")\(answer["apns"] as? Bool == true ? "" : " (Apple-Push nicht eingerichtet – finksafe-cli remote apns)")")
+    for device in devices {
+        print("    \(device["name"] as? String ?? "?")  (Push \(device["push"] as? Bool == true ? "an" : "aus"), zuletzt \(device["last_seen"] as? String ?? "–"), id \(device["id"] as? String ?? "?"))")
+    }
     print("  Offene Anfragen: \(answer["pending_requests"] as? Int ?? 0)")
     if answer["admin_blocked"] as? Bool == true { print("  Terminal-Verwaltung gesperrt (3 falsche Passwörter) – App neu starten") }
 
@@ -288,9 +301,34 @@ case "delete-passkey":
     _ = admin("delete_passkey", ["id": id])
     print("✓ Passkey gelöscht")
 
+case "pair":
+    let answer = admin("pair")
+    guard let url = answer["pair_url"] as? String else { fail("keine Kopplungsadresse erhalten") }
+    let minutes = (answer["expires_in"] as? Int ?? 600) / 60
+    print("In der Finksafe-App auf dem iPhone „Mit Mac koppeln“ und diesen Code scannen (iPhone mit Tailscale verbunden):\n")
+    printQR(url)
+    print("\nGilt \(minutes) Minuten und einmal. Danach: finksafe-cli remote status")
+
+case "apns":
+    guard let team = value("--team-id"), let key = value("--key-id"), let file = value("--key-file") else {
+        fail("apns --team-id T --key-id K --key-file AuthKey_K.p8 – Schlüssel aus developer.apple.com › Keys (Apple Push Notifications service)", code: 64)
+    }
+    let topic = value("--topic")
+    guard arguments.isEmpty else { fail("unbekannte Option: \(arguments[0])", code: 64) }
+    guard let pem = try? String(contentsOfFile: (file as NSString).expandingTildeInPath, encoding: .utf8) else { fail("\(file) nicht lesbar", code: 66) }
+    var params: [String: Any] = ["team_id": team, "key_id": key, "private_key": pem]
+    if let topic { params["topic"] = topic }
+    _ = admin("apns", params)
+    print("✓ Apple-Push eingerichtet (Schlüssel \(key.uppercased())). Die .p8-Datei kannst du jetzt sicher verwahren oder löschen.")
+
+case "delete-device":
+    guard let id = arguments.first else { fail("delete-device <id> – die id zeigt finksafe-cli remote status", code: 64) }
+    _ = admin("delete_device", ["id": id])
+    print("✓ iPhone entkoppelt")
+
 case "disable":
     _ = admin("disable")
-    print("✓ Fernfreigabe ausgeschaltet (Einstellungen und Passkeys gelöscht)")
+    print("✓ Fernfreigabe ausgeschaltet (Einstellungen, Passkeys und gekoppelte iPhones gelöscht)")
 
 default:
     fail("unbekannter Befehl „\(command)“ – finksafe-cli --help", code: 64)

@@ -1,4 +1,4 @@
-.PHONY: build test test-plugins e2e e2e-local app install release notarization-setup register sandbox clean
+.PHONY: build test test-plugins e2e e2e-local app install release notarization-setup ios ios-setup testflight register sandbox clean
 
 COMPOSE = docker compose -f docker/compose.yml $(if $(wildcard .env),--env-file .env,)
 
@@ -45,6 +45,16 @@ release:
 
 notarization-setup:
 	scripts/setup-notarization.sh
+
+ios:
+	cd ios && xcodegen generate --quiet && xcodebuild -quiet -project Finksafe.xcodeproj -scheme Finksafe \
+	  -destination 'generic/platform=iOS Simulator' -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+
+ios-setup:
+	scripts/setup-ios.sh
+
+testflight:
+	scripts/ios-testflight.sh
 
 clean:
 	rm -rf .build build node_modules

@@ -1,8 +1,9 @@
 // End-to-end check of Finksafe v2: the real broker binary, the real MCP server through the official
 // MCP SDK client, and local mock sites (Payload, Directus, form login with CSRF+TOTP, passkey site,
-// bearer API, ntfy). Plays the app's role over the broker's private control pipe and the iPhone's role
-// on the approval page (Fernfreigabe) with a software passkey, and the terminal user's role with the real
-// finksafe-cli (Fernfreigabe per Terminal); Touch ID itself is the only piece not exercised here (manual test, see README).
+// bearer API, ntfy, APNs). Plays the app's role over the broker's private control pipe, the iPhone's role
+// on the approval page (Fernfreigabe) with a software passkey and as the paired iPhone app with two software P-256
+// keys, and the terminal user's role with the real finksafe-cli (Fernfreigabe per Terminal); Touch ID and Face ID
+// themselves are the only pieces not exercised here (manual test, see README).
 //   node Tests/e2e/run.mjs [--no-container]
 // Every secret (passwords, tokens, TOTP seeds, agent key) is generated per run and never printed.
 import { spawn, spawnSync } from 'node:child_process';
@@ -16,7 +17,9 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { base32Encode, startMockSites, totpMatches } from './mock-sites.mjs';
+import { startApnsMock } from './apns-mock.mjs';
 import { startNtfyMock } from './ntfy-mock.mjs';
+import { decodeTerminalQR } from './terminal-qr.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '../..');
 const BROKER_BIN = path.join(ROOT, 'build/Finksafe.app/Contents/MacOS/finksafe-broker');
@@ -28,13 +31,14 @@ const BROKER_PORT = 47133;
 const PORTS = { payload: 47140, directus: 47141, form: 47142, passkey: 47143, bearer: 47144 };
 const NTFY_PORT = 47145;
 const NTFY_TOPIC = 'finksafe-e2etopic01';
+const APNS_PORT = 47146;
 // The e2e broker's approval server (HTTP on 127.0.0.1); the page's WebAuthn origin as tailscale serve would expose it.
 const APPROVAL_PORT = 47134;
 const APPROVAL_ORIGIN = `https://localhost:${APPROVAL_PORT}`;
 const VAULT_SERVICE = 'de.finksmart.finksafe.e2e.vault';
 const EXPECTED_TOOLS = ['check_login', 'list_entries', 'lock', 'request', 'request_access', 'unlock'];
 // Control replies only the app sees (after Touch ID); everything else must be free of secrets.
-const APP_ONLY_OPS = new Set(['create_agent_key', 'totp_code', 'remote_enroll', 'copy_secret']);
+const APP_ONLY_OPS = new Set(['create_agent_key', 'totp_code', 'remote_enroll', 'remote_pair', 'copy_secret']);
 const withContainer = !process.argv.includes('--no-container');
 // A real Claude Code session in the VM needs the agent's own credential in .env.agent (never read here).
 const withClaude = withContainer && fs.existsSync(path.join(ROOT, '.env.agent'));
@@ -82,6 +86,11 @@ const bodyMarker = `b${crypto.randomBytes(8).toString('hex')}`;
 let agentKey = null;
 const remoteSecrets = []; // [label, value]: enrollment tokens and WebAuthn challenges, for the leak scan
 const cliOutput = []; // stdout and stderr of every finksafe-cli run, for the leak scan
+// The test .p8 (Apple's AuthKey_<id>.p8 is a PKCS#8 PEM of a P-256 key); the APNs mock verifies JWTs with its public key.
+const apnsKeys = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+const apnsP8 = apnsKeys.privateKey.export({ type: 'pkcs8', format: 'pem' });
+const apnsKeyParts = [...apnsP8.split('\n').filter((line) => line && !line.startsWith('-----')), apnsKeys.privateKey.export({ format: 'jwk' }).d];
+const phonePrivateKeys = []; // private scalars of every software iPhone key, for the leak scan
 
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'finksafe-e2e-'));
 const logs = {
@@ -131,7 +140,8 @@ class Broker {
     this.#queue = [];
     this.#waiters = [];
     const stderr = fs.openSync(logs.broker, 'a');
-    this.proc = spawn(BROKER_BIN, ['--profile', 'e2e', '--run-id', runId, '--plugins-dir', PLUGINS_DIR, '--audit-file', auditFile, '--admin-password', S.adminPassword], {
+    const args = ['--profile', 'e2e', '--run-id', runId, '--plugins-dir', PLUGINS_DIR, '--audit-file', auditFile, '--admin-password', S.adminPassword];
+    this.proc = spawn(BROKER_BIN, [...args, '--apns-endpoint', `http://127.0.0.1:${APNS_PORT}`], {
       stdio: ['pipe', 'pipe', stderr],
       env: { PATH: '/usr/bin:/bin', HOME: os.homedir() },
     });
@@ -268,6 +278,7 @@ const broker = new Broker();
 const clients = [];
 let mocks;
 let ntfy;
+let apns;
 
 async function connectMcp(extraEnv = {}, clientName = 'finksafe-e2e') {
   const transport = new StdioClientTransport({
@@ -295,8 +306,8 @@ const brief = (reply) => (reply ? `${reply.status ?? reply.result ?? (reply.ok =
 const outcome = (reply) => (reply ? [reply.status, reply.error, reply.detail].filter(Boolean).join('/') || 'leer' : 'keine Antwort');
 
 /** One request to the broker's approval server; never throws (status 0 = not reachable). */
-async function approval(method, pathName, { json, body, contentType } = {}) {
-  const init = { method, headers: {}, redirect: 'manual' };
+async function approval(method, pathName, { json, body, contentType, headers = {} } = {}) {
+  const init = { method, headers: { ...headers }, redirect: 'manual' };
   if (json !== undefined) {
     init.body = JSON.stringify(json);
     init.headers['Content-Type'] = 'application/json';
@@ -325,6 +336,84 @@ async function ntfyPushes(atLeast = 0) {
     if (list.length >= atLeast || Date.now() > deadline) return list;
     await sleep(100);
   }
+}
+
+/** Pushes the APNs mock received (inspection endpoint); waits up to 5 s for at least `atLeast`. */
+async function apnsPushes(atLeast = 0) {
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    const list = await (await fetch(`http://127.0.0.1:${APNS_PORT}/_e2e/pushes`)).json();
+    if (list.length >= atLeast || Date.now() > deadline) return list;
+    await sleep(100);
+  }
+}
+
+/** JSON with sorted keys, to compare payloads exactly. */
+const canonical = (value) =>
+  Array.isArray(value)
+    ? `[${value.map(canonical).join()}]`
+    : value && typeof value === 'object'
+      ? `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`).join()}}`
+      : JSON.stringify(value);
+
+/**
+ * Software iPhone for the app API (/api/*): a device key and an approval key (P-256, Secure Enclave on the real phone),
+ * public keys as raw x||y or X9.63 (0x04||x||y) base64, signatures DER base64url. `id` is set once paired.
+ */
+function softPhone() {
+  const keys = { device: crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' }), approval: crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' }) };
+  for (const pair of Object.values(keys)) phonePrivateKeys.push(pair.privateKey.export({ format: 'jwk' }).d);
+  const raw = (which) => {
+    const jwk = keys[which].publicKey.export({ format: 'jwk' });
+    return Buffer.concat([Buffer.from(jwk.x, 'base64url'), Buffer.from(jwk.y, 'base64url')]);
+  };
+  return {
+    id: null,
+    rawKey: (which) => raw(which).toString('base64'),
+    x963Key: (which) => Buffer.concat([Buffer.from([0x04]), raw(which)]).toString('base64'),
+    sign: (which, message) => crypto.sign('sha256', Buffer.from(message, 'utf8'), keys[which].privateKey).toString('base64url'),
+  };
+}
+
+/** POST /api/pair; both signatures over "finksafe-pair-v1\n" + token + "\n" + device_key + "\n" + approval_key as sent. */
+async function pairPhone(phone, token, { name, apnsToken = null, environment = 'sandbox', deviceKey = phone.rawKey('device'), approvalKey = phone.rawKey('approval'), signers = ['device', 'approval'], override = {} } = {}) {
+  const message = `finksafe-pair-v1\n${token}\n${deviceKey}\n${approvalKey}`;
+  const json = {
+    token,
+    name,
+    device_key: deviceKey,
+    approval_key: approvalKey,
+    apns_token: apnsToken,
+    apns_environment: environment,
+    device_signature: phone.sign(signers[0], message),
+    approval_signature: phone.sign(signers[1], message),
+    ...override,
+  };
+  const response = await approval('POST', '/api/pair', { json });
+  if (response.json?.status === 'paired') phone.id = response.json.device;
+  return response;
+}
+
+/** POST /api/challenge; the challenge goes into the leak scan. */
+async function phoneChallenge(device) {
+  const challenge = (await approval('POST', '/api/challenge', { json: { device } })).json?.challenge;
+  if (typeof challenge === 'string') remoteSecrets.push(['Geräte-Challenge', challenge]);
+  return challenge ?? null;
+}
+
+/**
+ * POST /api/call signed over "finksafe-device-v1\n" + the exact body. Options: key (default: approval for approve/grant,
+ * else device), signer (another phone's keys), challenge (default: a fresh one), device (id in the body),
+ * tamper (flip a signature bit), unsigned (no signature header).
+ */
+async function phoneCall(phone, action, params = {}, options = {}) {
+  const { key = ['approve', 'grant'].includes(action) ? 'approval' : 'device', signer = phone, device = phone.id, tamper = false, unsigned = false } = options;
+  const challenge = 'challenge' in options ? options.challenge : await phoneChallenge(device);
+  const body = JSON.stringify({ device, challenge, action, params });
+  const signature = Buffer.from(signer.sign(key, `finksafe-device-v1\n${body}`), 'base64url');
+  if (tamper) signature[signature.length - 1] ^= 0x01;
+  const headers = unsigned ? {} : { 'X-Finksafe-Signature': signature.toString('base64url') };
+  return approval('POST', '/api/call', { body, contentType: 'application/json', headers });
 }
 
 /** Minimal CBOR encoder (definite lengths): integers, byte strings, text, arrays, Maps. */
@@ -424,6 +513,7 @@ try {
     bearer: { port: PORTS.bearer, readWriteToken: S.bearerRw, readOnlyToken: S.bearerRo, dbPassword: S.dbPassword },
   });
   ntfy = await startNtfyMock({ port: NTFY_PORT, logFile: logs.mocks });
+  apns = await startApnsMock({ port: APNS_PORT, logFile: logs.mocks, publicKey: apnsKeys.publicKey });
 
   const ready = await broker.start();
   record('Broker (e2e-Profil) startet', ready?.event === 'ready' && ready.profile === 'e2e' && ready.port === BROKER_PORT, brief(ready));
@@ -943,7 +1033,7 @@ try {
   ntfy.failWith(403);
   reply = await broker.send({ op: 'remote_test_push' });
   ntfy.failWith(0);
-  record('Testnachricht: ntfy lehnt ab → push_failed mit HTTP 403', reply?.ok === false && reply.error === 'push_failed' && reply.detail === 'HTTP 403', outcome(reply));
+  record('Testnachricht: ntfy lehnt ab → push_failed mit HTTP 403', reply?.ok === false && reply.error === 'push_failed' && reply.detail === 'ntfy: HTTP 403', outcome(reply));
   reply = await broker.send({ op: 'remote_test_push' });
   let pushes = await ntfyPushes(2);
   record(
@@ -1358,6 +1448,495 @@ try {
   status = await broker.send({ op: 'status' });
   record('Nach dem Neustart: Sperre aufgehoben, finksafe-cli remote disable schaltet aus', term.code === 0 && term.stdout.includes('ausgeschaltet') && status?.remote === null, cliBrief(term));
 
+  // iPhone-App: the broker pushes straight to Apple (here the APNs mock, checking the JWT against the test .p8), and the
+  // "iPhone" (software device, two P-256 keys) pairs with a one-time token, then signs every call over the exact body and
+  // a single-use challenge; approve and grant need the approval key (Face ID on the real phone). The app sets it up over
+  // the control pipe, the terminal user with finksafe-cli.
+  const APNS_TEAM = 'ABCDE12345';
+  const APNS_KEY = 'E2EKEY0001';
+  const APNS_CLI_KEY = 'E2EKEY0002';
+  const APNS_TOPIC = 'de.finksmart.finksafe.ios';
+  const apnsSave = { team_id: APNS_TEAM, key_id: APNS_KEY, private_key: apnsP8 };
+  const apiBrief = (response) => `HTTP ${response?.status}: ${outcome(response?.json)}`;
+  const deviceStatus = async (id) => (await broker.send({ op: 'status' }))?.remote?.devices?.find((device) => device.id === id);
+  reply = await broker.send({ op: 'remote_apns_save', ...apnsSave });
+  const pairBefore = await broker.send({ op: 'remote_pair' });
+  record(
+    'remote_apns_save und remote_pair vor der Einrichtung: not_configured',
+    reply?.error === 'not_configured' && pairBefore?.ok === false && pairBefore.error === 'not_configured',
+    `${outcome(reply)}, ${outcome(pairBefore)}`,
+  );
+  let ntfyCount = (await ntfyPushes()).length;
+  status = await broker.send({ op: 'remote_save', ...remote, ntfy_topic: '' });
+  record(
+    'remote_save mit leerem ntfy-Thema (ntfy aus): eingerichtet, apns null, keine iPhones',
+    status?.ok === true && status.remote?.ntfy_topic === '' && status.remote.apns === null && status.remote.devices?.length === 0,
+    outcome(status),
+  );
+  const invalidApns = [
+    ['invalid_team_id', { team_id: 'kurz' }],
+    ['invalid_key_id', { key_id: 'E2E-KEY' }],
+    ['invalid_apns_key', { private_key: '-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----' }],
+    ['invalid_topic', { topic: 'kein topic' }],
+  ];
+  const apnsErrors = [];
+  for (const [, change] of invalidApns) apnsErrors.push((await broker.send({ op: 'remote_apns_save', ...apnsSave, ...change }))?.error);
+  record(
+    'remote_apns_save: ungültige Team-ID, Key-ID, .p8 und Topic abgelehnt',
+    apnsErrors.join() === invalidApns.map(([code]) => code).join(),
+    apnsErrors.join(','),
+  );
+  status = await broker.send({ op: 'remote_apns_save', ...apnsSave });
+  record(
+    'remote_apns_save: Status nennt Team-ID, Key-ID, Standard-Topic und key_set, nie den Schlüssel',
+    status?.ok === true && canonical(status.remote?.apns) === canonical({ team_id: APNS_TEAM, key_id: APNS_KEY, topic: APNS_TOPIC, key_set: true }),
+    JSON.stringify(status?.remote?.apns ?? null),
+  );
+  status = await broker.send({ op: 'remote_apns_save', team_id: APNS_TEAM.toLowerCase(), key_id: APNS_KEY, topic: APNS_TOPIC });
+  record(
+    'remote_apns_save ohne private_key: Schlüssel bleibt, Team-ID groß geschrieben',
+    status?.ok === true && status.remote?.apns?.team_id === APNS_TEAM && status.remote.apns.key_set === true,
+    outcome(status),
+  );
+  reply = await access({ entries: [E.bearerRw], minutes: 5, wait_seconds: 0 });
+  record('request_access mit APNs, aber ohne Passkey und ohne iPhone: not_configured', reply.status === 'not_configured', brief(reply));
+
+  // Pairing.
+  async function pairToken() {
+    const opened = await broker.send({ op: 'remote_pair' });
+    let url = null;
+    try {
+      url = new URL(opened?.pair_url);
+    } catch {}
+    const token = url?.protocol === 'finksafe:' && url.host === 'pair' ? url.searchParams.get('t') : null;
+    if (token) remoteSecrets.push(['Kopplungs-Token', token]);
+    return { reply: opened, token, origin: url?.searchParams.get('o') ?? null };
+  }
+  const iphone = softPhone();
+  const iphoneToken = crypto.randomBytes(32).toString('hex');
+  let pairing = await pairToken();
+  record(
+    'remote_pair: finksafe://pair mit Origin der Freigabeseite (o) und Token (t), 10 Minuten gültig',
+    pairing.reply?.ok === true &&
+      pairing.reply.pair_url.startsWith('finksafe://pair?') &&
+      pairing.origin === APPROVAL_ORIGIN &&
+      /^[A-Za-z0-9_-]{16,}$/.test(pairing.token ?? '') &&
+      pairing.reply.expires_in === 600,
+    outcome(pairing.reply),
+  );
+  const replacedPairToken = pairing.token;
+  pairing = await pairToken();
+  let api = await pairPhone(iphone, replacedPairToken, { name: 'E2E-iPhone', apnsToken: iphoneToken });
+  record('Ersetzter Kopplungs-Token (nur einer gilt): not_found', api.json?.error === 'not_found', apiBrief(api));
+  api = await pairPhone(iphone, pairing.token, { name: 'E2E-iPhone', apnsToken: iphoneToken, signers: ['device', 'device'] });
+  record('Kopplung, Freigabeschlüssel-Signatur mit dem Gerätschlüssel: bad_signature (403)', api.status === 403 && api.json?.error === 'bad_signature', apiBrief(api));
+  const pairInvalid = [
+    await pairPhone(iphone, pairing.token, { name: 'E2E-iPhone', approvalKey: iphone.rawKey('device'), signers: ['device', 'device'] }),
+    await pairPhone(iphone, pairing.token, { name: 'E2E-iPhone', approvalKey: Buffer.alloc(64, 1).toString('base64') }),
+    await pairPhone(iphone, pairing.token, { name: 'E2E-iPhone', override: { device_signature: undefined } }),
+  ];
+  record(
+    'Kopplung mit zweimal demselben Schlüssel, Punkt nicht auf der Kurve, fehlender Signatur: invalid_request',
+    pairInvalid.every((response) => response.status === 400 && response.json?.error === 'invalid_request'),
+    pairInvalid.map(apiBrief).join(', '),
+  );
+  api = await pairPhone(iphone, pairing.token, { name: 'E2E-iPhone', apnsToken: iphoneToken, approvalKey: iphone.x963Key('approval') });
+  record(
+    'Kopplung danach mit demselben Token (Fehlversuche verbrauchen ihn nicht), Freigabeschlüssel als X9.63: paired, mac localhost',
+    api.status === 200 && api.json?.status === 'paired' && /^[A-Za-z0-9_-]{16}$/.test(api.json.device ?? '') && api.json.mac === 'localhost',
+    apiBrief(api),
+  );
+  api = await pairPhone(softPhone(), pairing.token, { name: 'Zweitgerät' });
+  record('Kopplungs-Token gilt nur einmal: not_found (404)', api.status === 404 && api.json?.error === 'not_found', apiBrief(api));
+  status = await broker.send({ op: 'status' });
+  let iphoneEntry = status?.remote?.devices?.find((device) => device.id === iphone.id);
+  const statusText = JSON.stringify(status ?? null);
+  record(
+    'Status: iPhone mit id, Name, Datum, zuletzt gesehen, Push an, sandbox – ohne Schlüssel und Push-Token',
+    status?.remote?.devices?.length === 1 &&
+      iphoneEntry?.name === 'E2E-iPhone' &&
+      Object.keys(iphoneEntry).sort().join() === 'created,environment,id,last_seen,name,push' &&
+      !Number.isNaN(Date.parse(iphoneEntry.created)) &&
+      iphoneEntry.push === true &&
+      iphoneEntry.environment === 'sandbox' &&
+      ![iphoneToken, iphone.rawKey('device'), iphone.rawKey('approval')].some((value) => statusText.includes(value)),
+    JSON.stringify(iphoneEntry ?? null),
+  );
+  const ipad = softPhone();
+  pairing = await pairToken();
+  api = await pairPhone(ipad, pairing.token, { name: 'E2E-iPad', deviceKey: ipad.x963Key('device') });
+  const ipadEntry = await deviceStatus(ipad.id);
+  record(
+    'Zweites Gerät ohne Push-Token, Gerätschlüssel als X9.63: paired, Push aus',
+    api.json?.status === 'paired' && ipadEntry?.name === 'E2E-iPad' && ipadEntry.push === false,
+    `${apiBrief(api)}, ${JSON.stringify(ipadEntry ?? null)}`,
+  );
+
+  // Signed calls.
+  api = await approval('POST', '/api/challenge', { json: { device: 'AAAAAAAAAAAAAAAA' } });
+  record('Challenge für unbekanntes Gerät: unknown_device (404)', api.status === 404 && api.json?.status === 'error' && api.json.error === 'unknown_device', apiBrief(api));
+  api = await phoneCall(iphone, 'status');
+  const phoneView = api.json;
+  const activity = Array.isArray(phoneView?.activity) ? phoneView.activity : [];
+  record(
+    'status vom iPhone: mac, Gerät, keine offenen Anfragen und Freigaben, alle Einträge',
+    api.status === 200 &&
+      phoneView?.status === 'ok' &&
+      phoneView.mac === 'localhost' &&
+      canonical(phoneView.device) === canonical({ id: iphone.id, name: 'E2E-iPhone' }) &&
+      phoneView.pending?.length === 0 &&
+      phoneView.grants?.length === 0 &&
+      phoneView.entries?.length === 6 &&
+      phoneView.entries.every((entry) => ['id', 'name', 'plugin', 'plugin_name'].every((key) => typeof entry[key] === 'string') && entry.granted === false && entry.remaining === null),
+    apiBrief(api),
+  );
+  record(
+    'status vom iPhone: Aktivität = letzte 20 Audit-Datensätze, neueste zuerst (Kopplung des iPads)',
+    activity.length === 20 &&
+      activity.every((item) => !Number.isNaN(Date.parse(item.at)) && typeof item.actor === 'string' && typeof item.action === 'string' && 'entry' in item && 'detail' in item && typeof item.result === 'string') &&
+      activity.every((item, index) => index === 0 || Date.parse(item.at) <= Date.parse(activity[index - 1].at)) &&
+      activity[0].actor === 'iPhone-Kopplung' &&
+      activity[0].action === 'remote_pair' &&
+      activity[0].detail === 'E2E-iPad',
+    JSON.stringify(activity[0] ?? null),
+  );
+  const badSignatures = [
+    await phoneCall(iphone, 'status', {}, { key: 'approval' }),
+    await phoneCall(iphone, 'status', {}, { tamper: true }),
+    await phoneCall(iphone, 'status', {}, { unsigned: true }),
+    await phoneCall(iphone, 'status', {}, { signer: ipad }),
+  ];
+  record(
+    'status mit Freigabeschlüssel, verfälschter, fehlender oder fremder Signatur: bad_signature (403)',
+    badSignatures.every((response) => response.status === 403 && response.json?.error === 'bad_signature'),
+    badSignatures.map(apiBrief).join(', '),
+  );
+  let challenge = await phoneChallenge(iphone.id);
+  const wrongKeys = [
+    await phoneCall(iphone, 'approve', { request: 'AAAAAAAAAAAAAAAAAAAAAA' }, { key: 'device', challenge }),
+    await phoneCall(iphone, 'grant', { entries: [E.payload], minutes: 5 }, { key: 'device', challenge }),
+  ];
+  api = await phoneCall(iphone, 'status', {}, { challenge });
+  record(
+    'approve und grant mit dem Gerätschlüssel: wrong_key (403); die Challenge bleibt dabei gültig',
+    wrongKeys.every((response) => response.status === 403 && response.json?.error === 'wrong_key') && api.json?.status === 'ok',
+    `${wrongKeys.map(apiBrief).join(', ')}; danach ${apiBrief(api)}`,
+  );
+  const wrongChallenges = [
+    await phoneCall(iphone, 'status', {}, { challenge }),
+    await phoneCall(iphone, 'status', {}, { challenge: await phoneChallenge(ipad.id) }),
+    await phoneCall(iphone, 'status', {}, { challenge: crypto.randomBytes(32).toString('base64url') }),
+  ];
+  record(
+    'Verbrauchte, fremde (anderes Gerät) und erfundene Challenge: wrong_challenge (403)',
+    wrongChallenges.every((response) => response.status === 403 && response.json?.error === 'wrong_challenge'),
+    wrongChallenges.map(apiBrief).join(', '),
+  );
+  const challenges = [];
+  for (let index = 0; index < 6; index += 1) challenges.push(await phoneChallenge(iphone.id));
+  const oldestChallenge = await phoneCall(iphone, 'status', {}, { challenge: challenges[0] });
+  const newestChallenge = await phoneCall(iphone, 'status', {}, { challenge: challenges[5] });
+  record(
+    'Höchstens fünf offene Challenges je Gerät: die älteste verfällt',
+    oldestChallenge.json?.error === 'wrong_challenge' && newestChallenge.json?.status === 'ok',
+    `${apiBrief(oldestChallenge)}, ${apiBrief(newestChallenge)}`,
+  );
+  const strangers = [
+    await phoneCall(iphone, 'status', {}, { device: 'AAAAAAAAAAAAAAAA', challenge: 'AAAA' }),
+    await phoneCall(iphone, 'reveal', {}),
+  ];
+  record(
+    'Aufruf für unbekanntes Gerät: unknown_device (404); unbekannte Aktion: invalid_request',
+    strangers[0].status === 404 && strangers[0].json?.error === 'unknown_device' && strangers[1].status === 400 && strangers[1].json?.error === 'invalid_request',
+    strangers.map(apiBrief).join(', '),
+  );
+
+  // Agent asks: APNs push to the paired iPhone, approval with the approval key while the agent waits.
+  let apnsCount = (await apnsPushes()).length;
+  ntfyCount = (await ntfyPushes()).length;
+  const phoneReason = `iPhone-Grund-${crypto.randomBytes(6).toString('hex')}`;
+  reply = await access({ entries: ['Bearer E2E RW', E.payload], minutes: 5, reason: `Deploy ${phoneReason}`, wait_seconds: 0 });
+  const p1 = reply.request_id;
+  record('request_access nur mit gekoppeltem iPhone (kein Passkey): pending', reply.status === 'pending' && typeof p1 === 'string', brief(reply));
+  await apnsPushes(apnsCount + 1);
+  await sleep(300);
+  const requestPushes = (await apnsPushes()).slice(apnsCount);
+  const ap = requestPushes[0];
+  const sentAt = Date.now() / 1000;
+  record(
+    'APNs: genau ein Push, an das Token des iPhones (nicht an das iPad ohne Token), Antwort 200',
+    requestPushes.length === 1 && ap.token === iphoneToken && ap.status === 200,
+    requestPushes.map((item) => `${item.token.slice(0, 6)}… ${item.status} ${item.reason ?? ''}`).join('; ') || 'kein Push',
+  );
+  const expectedPayload = {
+    aps: {
+      alert: { title: 'Finksafe: Freigabe angefragt', body: 'E2E-Hauptagent möchte 2 Einträge für 5 Minuten.' },
+      sound: 'default',
+      category: 'ACCESS_REQUEST',
+      'interruption-level': 'time-sensitive',
+      'thread-id': 'finksafe-requests',
+    },
+    request_id: p1,
+  };
+  record('APNs-Payload genau nach Vertrag (Titel, Text, Kategorie ACCESS_REQUEST, request_id)', canonical(ap?.body) === canonical(expectedPayload), JSON.stringify(ap?.body ?? null).slice(0, 300));
+  const apText = JSON.stringify(ap?.body ?? null);
+  record('APNs-Payload ohne Eintragsnamen, Eintrags-IDs und Grund', ap !== undefined && ['Bearer E2E RW', 'Payload E2E', E.bearerRw, E.payload, phoneReason].every((value) => !apText.includes(value)));
+  record(
+    'APNs-Header: apns-topic, apns-push-type alert, apns-priority 10, apns-expiration in ≤ 300 s, JSON',
+    ap?.topic === APNS_TOPIC &&
+      ap.push_type === 'alert' &&
+      ap.priority === '10' &&
+      Number(ap.expiration) >= sentAt + 290 &&
+      Number(ap.expiration) <= sentAt + 301 &&
+      String(ap.content_type).startsWith('application/json'),
+    `${ap?.topic}, ${ap?.push_type}, ${ap?.priority}, +${Math.round(Number(ap?.expiration) - sentAt)} s`,
+  );
+  record(
+    'APNs-JWT: „bearer“, ES256 mit dem Test-.p8 verifiziert, kid = Key-ID, iss = Team-ID, iat aktuell',
+    String(ap?.authorization).startsWith('bearer ') && ap.jwt?.valid === true && ap.jwt.kid === APNS_KEY && ap.jwt.iss === APNS_TEAM && Math.abs(ap.jwt.iat - sentAt) < 120,
+    JSON.stringify(ap?.jwt ?? null),
+  );
+  record('Leeres ntfy-Thema: kein ntfy-Push', (await ntfyPushes()).length === ntfyCount);
+  api = await phoneCall(iphone, 'status');
+  const seen = api.json?.pending?.find((pending) => pending.id === p1);
+  record(
+    'status vom iPhone: offene Anfrage mit Agent, Einträgen (id, Name, Plugin), Minuten, Grund, Restzeit',
+    seen?.agent?.name === 'E2E-Hauptagent' &&
+      seen.agent.verified === false &&
+      typeof seen.agent.client === 'string' &&
+      seen.entries?.map((entry) => entry.id).sort().join() === [E.bearerRw, E.payload].sort().join() &&
+      seen.entries.map((entry) => entry.name).sort().join() === 'Bearer E2E RW,Payload E2E' &&
+      seen.entries.every((entry) => typeof entry.plugin === 'string' && entry.plugin.length > 0) &&
+      seen.minutes === 5 &&
+      seen.reason === `Deploy ${phoneReason}` &&
+      seen.expires_in > 290 &&
+      seen.expires_in <= 300,
+    JSON.stringify(seen ?? null).slice(0, 300),
+  );
+  const phoneWaiting = access({ request_id: p1, wait_seconds: 30 });
+  await sleep(500);
+  const phoneApprovedAt = Date.now();
+  api = await phoneCall(iphone, 'approve', { request: p1 });
+  record('approve vom iPhone (Freigabeschlüssel): approved, 5 Minuten', api.status === 200 && api.json?.status === 'approved' && api.json.minutes === 5, apiBrief(api));
+  const phoneWaited = await phoneWaiting;
+  const phoneWaitedMs = Date.now() - phoneApprovedAt;
+  record(
+    'Wartender request_access-Aufruf meldet approved sofort',
+    phoneWaited.status === 'approved' && phoneWaited.request_id === p1 && phoneWaitedMs < 3000,
+    `${brief(phoneWaited)} nach ${phoneWaitedMs} ms`,
+  );
+  reply = await req(client, E.bearerRw, 'GET', '/v1/servers');
+  const otherLocked = await req(client, E.directus, 'GET', '/items/articles');
+  api = await phoneCall(iphone, 'status');
+  const phoneGrant = api.json?.grants?.find((grant) => grant.source === 'iPhone „E2E-iPhone“');
+  record(
+    'Nach der Freigabe vom iPhone: request geht, anderer Eintrag locked; status zeigt Freigabe (Quelle iPhone „E2E-iPhone“, ≤ 300 s)',
+    reply.http_status === 200 &&
+      otherLocked.status === 'locked' &&
+      [...(phoneGrant?.entries ?? [])].sort().join() === 'Bearer E2E RW,Payload E2E' &&
+      phoneGrant.remaining > 290 &&
+      phoneGrant.remaining <= 300 &&
+      typeof phoneGrant.id === 'string' &&
+      api.json.pending.length === 0 &&
+      api.json.entries.filter((entry) => entry.granted).map((entry) => entry.id).sort().join() === [E.bearerRw, E.payload].sort().join(),
+    `${brief(reply)}, ${brief(otherLocked)}, ${JSON.stringify(api.json?.grants ?? null).slice(0, 200)}`,
+  );
+  api = await phoneCall(iphone, 'approve', { request: p1 });
+  record('approve auf erledigte Anfrage: not_pending (409)', api.status === 409 && api.json?.error === 'not_pending', apiBrief(api));
+
+  // Denial from the notification: the request id comes from the push.
+  apnsCount = (await apnsPushes()).length;
+  const phoneDenied = access({ entries: [E.directus], minutes: 10, reason: 'Artikel lesen', wait_seconds: 30 });
+  const denyPushes = await apnsPushes(apnsCount + 1);
+  const p2 = denyPushes.length > apnsCount ? denyPushes.at(-1).body?.request_id : undefined;
+  api = await phoneCall(iphone, 'deny', { request: p2 });
+  const phoneDeniedResult = await phoneDenied;
+  const twice = await phoneCall(iphone, 'deny', { request: p2 });
+  reply = await req(client, E.directus, 'GET', '/items/articles');
+  record(
+    'deny vom iPhone (Gerätschlüssel) mit der request_id aus dem Push: denied; wartender Aufruf denied, Eintrag locked; nochmal → not_pending',
+    api.json?.status === 'denied' && phoneDeniedResult.status === 'denied' && phoneDeniedResult.request_id === p2 && reply.status === 'locked' && twice.json?.error === 'not_pending',
+    `${apiBrief(api)}, ${brief(phoneDeniedResult)}, ${brief(reply)}, ${apiBrief(twice)}`,
+  );
+  api = await phoneCall(iphone, 'lock');
+  listed = await tool(client, 'list_entries');
+  status = await broker.send({ op: 'status' });
+  record(
+    'lock vom iPhone (Gerätschlüssel): locked, alle Freigaben beendet',
+    api.json?.status === 'locked' && listed.entries?.every((entry) => !entry.granted) === true && status?.grants?.length === 0,
+    apiBrief(api),
+  );
+
+  // Grant without an agent request.
+  const grantIds = [E.form, E.bearerRo];
+  api = await phoneCall(iphone, 'grant', { entries: grantIds, minutes: 5 }, { key: 'device' });
+  record('grant mit dem Gerätschlüssel: wrong_key (403), nichts freigegeben', api.status === 403 && api.json?.error === 'wrong_key' && (await broker.send({ op: 'status' }))?.grants?.length === 0, apiBrief(api));
+  const badGrants = [
+    await phoneCall(iphone, 'grant', { entries: ['gibt-es-nicht'], minutes: 5 }),
+    await phoneCall(iphone, 'grant', { entries: grantIds, minutes: 90 }),
+    await phoneCall(iphone, 'grant', { entries: [], minutes: 5 }),
+  ];
+  record(
+    'grant: unbekannter Eintrag → unknown_entry (409), 90 Minuten und leere Liste → invalid_request',
+    badGrants[0].status === 409 && badGrants[0].json?.error === 'unknown_entry' && badGrants.slice(1).every((response) => response.status === 400 && response.json?.error === 'invalid_request'),
+    badGrants.map(apiBrief).join(', '),
+  );
+  api = await phoneCall(iphone, 'grant', { entries: grantIds, minutes: 5 });
+  listed = await tool(client, 'list_entries');
+  const phoneGranted = (listed.entries ?? []).filter((entry) => entry.granted);
+  reply = await req(client, E.bearerRo, 'GET', '/v1/servers');
+  record(
+    'grant vom iPhone (Freigabeschlüssel) für zwei Einträge, 5 Minuten: granted, 300 s; list_entries zeigt genau diese, request geht',
+    api.json?.status === 'granted' &&
+      api.json.remaining === 300 &&
+      phoneGranted.map((entry) => entry.id).sort().join() === [...grantIds].sort().join() &&
+      phoneGranted.every((entry) => entry.remaining > 290 && entry.remaining <= 300) &&
+      reply.http_status === 200,
+    `${apiBrief(api)}, granted ${phoneGranted.map((entry) => entry.id).join(',')}`,
+  );
+
+  // Push token changes; a token Apple reports gone is dropped.
+  const iphoneToken2 = crypto.randomBytes(32).toString('hex');
+  api = await phoneCall(iphone, 'update_token', { apns_token: iphoneToken2, apns_environment: 'production' });
+  iphoneEntry = await deviceStatus(iphone.id);
+  record('update_token: ok, Status zeigt Push an, production', api.json?.status === 'ok' && iphoneEntry?.push === true && iphoneEntry.environment === 'production', `${apiBrief(api)}, ${JSON.stringify(iphoneEntry ?? null)}`);
+  apnsCount = (await apnsPushes()).length;
+  reply = await broker.send({ op: 'remote_test_push' });
+  const testPushes = (await apnsPushes(apnsCount + 1)).slice(apnsCount);
+  record(
+    'remote_test_push: Testnachricht per APNs an das neue Token (ntfy aus), ohne Kategorie',
+    reply?.ok === true &&
+      reply.push === 'sent' &&
+      testPushes.length === 1 &&
+      testPushes[0].token === iphoneToken2 &&
+      testPushes[0].status === 200 &&
+      testPushes[0].jwt?.valid === true &&
+      canonical(testPushes[0].body) === canonical({ aps: { alert: { title: 'Finksafe: Testnachricht', body: 'Push-Nachrichten kommen an.' }, sound: 'default' } }),
+    `${outcome(reply)}, ${testPushes.length} Push`,
+  );
+  apns.markGone(iphoneToken2);
+  reply = await broker.send({ op: 'remote_test_push' });
+  iphoneEntry = await deviceStatus(iphone.id);
+  record(
+    'Token bei Apple abgemeldet (410 Unregistered): remote_test_push → push_failed mit Grund, danach Push aus',
+    reply?.ok === false && reply.error === 'push_failed' && /410/.test(reply.detail ?? '') && iphoneEntry?.push === false,
+    `${outcome(reply)}, push ${iphoneEntry?.push}`,
+  );
+  apnsCount = (await apnsPushes()).length;
+  reply = await access({ entries: [E.directus], minutes: 5, wait_seconds: 0 });
+  await sleep(500);
+  record('Ohne Push-Token: request_access pending, kein APNs-Push', reply.status === 'pending' && (await apnsPushes()).length === apnsCount, brief(reply));
+  await broker.send({ op: 'deny_request', id: reply.request_id });
+  api = await phoneCall(iphone, 'update_token', { apns_token: iphoneToken, apns_environment: 'sandbox' });
+  iphoneEntry = await deviceStatus(iphone.id);
+  record('update_token mit neuem Token: Push wieder an, sandbox', api.json?.status === 'ok' && iphoneEntry?.push === true && iphoneEntry.environment === 'sandbox', apiBrief(api));
+
+  // Device management in the app.
+  status = await broker.send({ op: 'remote_device_rename', id: iphone.id, name: 'Mein iPhone' });
+  api = await phoneCall(iphone, 'status');
+  const renameErrors = [
+    await broker.send({ op: 'remote_device_rename', id: 'AAAAAAAAAAAAAAAA', name: 'Fremd' }),
+    await broker.send({ op: 'remote_device_rename', id: iphone.id, name: '   ' }),
+  ];
+  record(
+    'remote_device_rename: neuer Name in Status und beim iPhone; unbekannte id → unknown_device, leerer Name → invalid_name',
+    status?.remote?.devices?.find((device) => device.id === iphone.id)?.name === 'Mein iPhone' &&
+      api.json?.device?.name === 'Mein iPhone' &&
+      renameErrors[0]?.error === 'unknown_device' &&
+      renameErrors[1]?.error === 'invalid_name',
+    `${outcome(status)}, ${renameErrors.map(outcome).join(', ')}`,
+  );
+  status = await broker.send({ op: 'remote_device_delete', id: ipad.id });
+  const ipadGone = [await approval('POST', '/api/challenge', { json: { device: ipad.id } }), await phoneCall(ipad, 'status', {}, { challenge: 'AAAA' })];
+  record(
+    'remote_device_delete: iPad entfernt, seine Challenge und Aufrufe → unknown_device',
+    status?.remote?.devices?.length === 1 && ipadGone.every((response) => response.status === 404 && response.json?.error === 'unknown_device'),
+    `${outcome(status)}, ${ipadGone.map(apiBrief).join(', ')}`,
+  );
+  api = await phoneCall(iphone, 'unpair');
+  status = await broker.send({ op: 'status' });
+  reply = await access({ entries: [E.directus], minutes: 5, wait_seconds: 0 });
+  const afterUnpair = await phoneCall(iphone, 'status', {}, { challenge: 'AAAA' });
+  record(
+    'unpair vom iPhone (Gerätschlüssel): unpaired, keine Geräte mehr, request_access not_configured, Aufrufe → unknown_device',
+    api.json?.status === 'unpaired' && status?.remote?.devices?.length === 0 && reply.status === 'not_configured' && afterUnpair.json?.error === 'unknown_device',
+    `${apiBrief(api)}, ${brief(reply)}, ${apiBrief(afterUnpair)}`,
+  );
+  await broker.send({ op: 'lock' });
+
+  // Terminal: APNs key from the .p8 file, pairing from the QR code in the terminal, unpairing by id.
+  const p8File = path.join(work, `AuthKey_${APNS_CLI_KEY}.p8`);
+  fs.writeFileSync(p8File, apnsP8, { mode: 0o600 });
+  const brokenP8 = path.join(work, 'AuthKey_KAPUTT.p8');
+  fs.writeFileSync(brokenP8, 'kein Schlüssel\n', { mode: 0o600 });
+  term = await cli(['--password-stdin', 'remote', 'apns', '--team-id', APNS_TEAM, '--key-id', APNS_CLI_KEY, '--key-file', brokenP8], password);
+  record('finksafe-cli remote apns mit ungültiger .p8: Exit 1, „kein gültiger APNs-Schlüssel“', term.code === 1 && term.stderr.includes('kein gültiger APNs-Schlüssel'), cliBrief(term));
+  term = await cli(['--password-stdin', 'remote', 'apns', '--team-id', APNS_TEAM, '--key-id', APNS_CLI_KEY, '--key-file', p8File], password);
+  status = await broker.send({ op: 'status' });
+  record(
+    'finksafe-cli remote apns --key-file: Exit 0, Schlüssel mit neuer Key-ID gesetzt, Schlüssel nie ausgegeben',
+    term.code === 0 &&
+      term.stdout.includes('Apple-Push eingerichtet') &&
+      status?.remote?.apns?.key_id === APNS_CLI_KEY &&
+      status.remote.apns.key_set === true &&
+      !apnsKeyParts.some((part) => `${term.stdout}${term.stderr}`.includes(part)),
+    cliBrief(term),
+  );
+  term = await cli(['--password-stdin', 'remote', 'pair'], password);
+  const cliPairUrl = decodeTerminalQR(term.stdout);
+  let cliPair = null;
+  try {
+    cliPair = new URL(cliPairUrl);
+  } catch {}
+  const cliPairToken = cliPair?.protocol === 'finksafe:' && cliPair.host === 'pair' && cliPair.searchParams.get('o') === APPROVAL_ORIGIN ? cliPair.searchParams.get('t') : null;
+  if (cliPairToken) remoteSecrets.push(['Kopplungs-Token (finksafe-cli)', cliPairToken]);
+  record(
+    'finksafe-cli remote pair: QR-Code im Terminal enthält finksafe://pair mit Freigabe-Origin und Token',
+    term.code === 0 && /^[A-Za-z0-9_-]{16,}$/.test(cliPairToken ?? ''),
+    `${cliBrief(term)}, QR ${cliPairUrl === null ? 'nicht lesbar' : cliPairToken ? 'ok' : 'ohne Kopplungsadresse'}`,
+  );
+  const termPhone = softPhone();
+  const termToken = crypto.randomBytes(32).toString('hex');
+  api = cliPairToken ? await pairPhone(termPhone, cliPairToken, { name: 'Terminal-iPhone', apnsToken: termToken }) : { status: 0, json: null };
+  term = await cli(['remote', 'status']);
+  record(
+    'Kopplung mit dem Token aus dem QR-Code; finksafe-cli remote status listet das iPhone mit Push an und id',
+    api.json?.status === 'paired' &&
+      term.code === 0 &&
+      term.stdout.includes('Terminal-iPhone') &&
+      term.stdout.includes('Push an') &&
+      term.stdout.includes(`id ${termPhone.id}`) &&
+      !term.stdout.includes('Apple-Push nicht eingerichtet'),
+    `${apiBrief(api)}, ${cliBrief(term)}`,
+  );
+  apnsCount = (await apnsPushes()).length;
+  reply = await access({ entries: [E.form], minutes: 5, wait_seconds: 0 });
+  const termPush = (await apnsPushes(apnsCount + 1))[apnsCount];
+  record(
+    'Push nach Einrichtung per Terminal: an das Terminal-iPhone, JWT mit der neuen Key-ID verifiziert',
+    reply.status === 'pending' && termPush?.token === termToken && termPush.status === 200 && termPush.jwt?.valid === true && termPush.jwt.kid === APNS_CLI_KEY && termPush.body?.request_id === reply.request_id,
+    `${brief(reply)}, ${JSON.stringify(termPush?.jwt ?? null)}`,
+  );
+  api = await phoneCall(termPhone, 'deny', { request: reply.request_id });
+  record('deny vom Terminal-iPhone: denied', api.json?.status === 'denied', apiBrief(api));
+  term = await cli(['--password-stdin', 'remote', 'delete-device', termPhone.id], password);
+  status = await broker.send({ op: 'status' });
+  const deletedAgain = await cli(['--password-stdin', 'remote', 'delete-device', termPhone.id], password);
+  record(
+    'finksafe-cli remote delete-device <id>: entkoppelt; dieselbe id nochmal → Exit 1 „Unbekanntes Gerät“',
+    term.code === 0 && term.stdout.includes('entkoppelt') && status?.remote?.devices?.length === 0 && deletedAgain.code === 1 && deletedAgain.stderr.includes('Unbekanntes Gerät'),
+    `${cliBrief(term)}; ${cliBrief(deletedAgain)}`,
+  );
+  status = await broker.send({ op: 'remote_apns_clear' });
+  record('remote_apns_clear: APNs-Einstellungen gelöscht', status?.ok === true && status.remote?.apns === null, outcome(status));
+  record(
+    'Kein APNs-Schlüssel in einer Steuerantwort (auch nicht in denen nur für die App)',
+    broker.control.length > 0 && broker.control.every((entry) => !apnsKeyParts.some((part) => entry.line.includes(part))),
+  );
+  status = await broker.send({ op: 'remote_disable' });
+  await broker.send({ op: 'lock' });
+  record('iPhone-App-Prüfung beendet: Fernfreigabe wieder aus', status?.ok === true && status.remote === null, outcome(status));
+
   if (withContainer) {
     const build = await compose(['build', 'agent']);
     record('Agenten-Image gebaut', build.status === 0, build.status === 0 ? '' : build.stderr.slice(-500));
@@ -1474,9 +2053,12 @@ try {
     'grant', 'lock', 'save_entry', 'delete_entry', 'check_entry', 'totp_code', 'copy_secret', 'passkey_create', 'passkey_delete', 'create_agent_key', 'revoke_agent_key', 'reload_vault',
     'approve_request', 'deny_request', 'request_expired',
     'remote_save', 'remote_disable', 'remote_enroll', 'remote_credential_delete', 'remote_credential_rename', 'remote_test_push',
+    'remote_pair', 'remote_apns_save', 'remote_apns_clear', 'remote_device_delete', 'remote_device_rename',
   ]);
   // Decisions and enrollment on the approval page: actor app, name "Fernfreigabe …" (passkey, page, setup).
   const PAGE_ACTIONS = new Set(['approve_request', 'deny_request', 'remote_enroll']);
+  // A paired iPhone: actor app, name "iPhone „<name>“"; the pairing itself as "iPhone-Kopplung".
+  const DEVICE_ACTIONS = new Set(['approve_request', 'deny_request', 'lock', 'grant', 'remote_device_delete']);
   const auditLog = (params = {}) => broker.send({ op: 'audit_log', limit: 500, ...params });
   const audit = await auditLog();
   const records = Array.isArray(audit?.records) ? audit.records : [];
@@ -1498,7 +2080,9 @@ try {
     typeof r.result === 'string' &&
     ((r.actor?.kind === 'agent' && AGENT_ACTIONS.has(r.action) && ['local', 'sandbox'].includes(r.actor.via)) ||
       (r.actor?.kind === 'app' && r.actor.name === 'Finksafe-App' && APP_ACTIONS.has(r.action)) ||
-      (r.actor?.kind === 'app' && /^Fernfreigabe/.test(r.actor.name ?? '') && PAGE_ACTIONS.has(r.action)));
+      (r.actor?.kind === 'app' && /^Fernfreigabe/.test(r.actor.name ?? '') && PAGE_ACTIONS.has(r.action)) ||
+      (r.actor?.kind === 'app' && r.actor.name === 'iPhone-Kopplung' && r.action === 'remote_pair') ||
+      (r.actor?.kind === 'app' && /^iPhone „.+“$/.test(r.actor.name ?? '') && DEVICE_ACTIONS.has(r.action)));
   const malformed = records.find((r) => !wellFormed(r));
   record(
     'Audit: Datensätze vollständig (time, actor, action, entry, detail, result), kein status/audit_log',
@@ -1652,6 +2236,33 @@ try {
     missingDecisions.length === 0,
     missingDecisions.map(([label]) => `fehlt: ${label}`).join('; ') || `${decisions.length} Entscheidungen`,
   );
+  const byPhone = (r, name, action, result, detail) =>
+    r.actor?.kind === 'app' && r.actor.name === `iPhone „${name}“` && r.action === action && r.result === result && (detail === undefined || r.detail === detail);
+  const byApp = (r, action, result, detail) => r.actor?.name === 'Finksafe-App' && r.action === action && r.result === result && (detail === undefined || r.detail === detail);
+  const phoneGrantDetail = `${[E.form, E.bearerRo].sort().map((id) => Object.values(definitions).find((definition) => definition.id === id)?.name).join(', ')} · 5 min`;
+  const missingPhone = [
+    ['Kopplung „E2E-iPhone“ als iPhone-Kopplung', (r) => r.actor?.kind === 'app' && r.actor.name === 'iPhone-Kopplung' && r.action === 'remote_pair' && r.detail === 'E2E-iPhone' && r.result === 'ok'],
+    ['Kopplung „Terminal-iPhone“', (r) => r.actor?.name === 'iPhone-Kopplung' && r.action === 'remote_pair' && r.detail === 'Terminal-iPhone'],
+    ['approve_request', (r) => byPhone(r, 'E2E-iPhone', 'approve_request', 'approved', 'E2E-Hauptagent: Bearer E2E RW, Payload E2E · 5 min')],
+    ['deny_request', (r) => byPhone(r, 'E2E-iPhone', 'deny_request', 'denied', 'E2E-Hauptagent: Directus E2E · 10 min')],
+    ['deny_request Terminal-iPhone', (r) => byPhone(r, 'Terminal-iPhone', 'deny_request', 'denied', 'E2E-Hauptagent: Formular E2E · 5 min')],
+    ['lock', (r) => byPhone(r, 'E2E-iPhone', 'lock', 'locked')],
+    ['grant mit Einträgen und Dauer', (r) => byPhone(r, 'E2E-iPhone', 'grant', 'ok', phoneGrantDetail)],
+    ['unpair als remote_device_delete', (r) => byPhone(r, 'Mein iPhone', 'remote_device_delete', 'ok', 'Mein iPhone')],
+    ['App: remote_pair', (r) => byApp(r, 'remote_pair', 'ok', 'Kopplungslink erstellt')],
+    ['App: remote_pair not_configured', (r) => byApp(r, 'remote_pair', 'not_configured')],
+    ['App: remote_apns_save mit Key-ID und Team', (r) => byApp(r, 'remote_apns_save', 'ok', `Schlüssel ${APNS_KEY} (Team ${APNS_TEAM})`)],
+    ['App: remote_apns_save invalid_apns_key', (r) => byApp(r, 'remote_apns_save', 'invalid_apns_key')],
+    ['App: remote_device_rename', (r) => byApp(r, 'remote_device_rename', 'ok', 'E2E-iPhone')],
+    ['App: remote_device_rename unknown_device', (r) => byApp(r, 'remote_device_rename', 'unknown_device')],
+    ['App: remote_device_delete', (r) => byApp(r, 'remote_device_delete', 'ok', 'E2E-iPad')],
+    ['App: remote_apns_clear', (r) => byApp(r, 'remote_apns_clear', 'ok')],
+  ].filter(([, match]) => !records.some(match));
+  record(
+    'Audit: iPhone-App – Kopplung als iPhone-Kopplung; approve/deny/lock/grant/unpair als iPhone „…“ mit Agent, Einträgen, Dauer; App-Aktionen dazu',
+    missingPhone.length === 0,
+    missingPhone.map(([label]) => `fehlt: ${label}`).join('; '),
+  );
   if (withContainer) {
     const sandbox = records.filter((r) => r.actor?.via === 'sandbox');
     record(
@@ -1675,6 +2286,7 @@ try {
     r.entry === null;
   const missingAdmin = [
     ['status', 'ok'], ['setup', 'ok'], ['enroll', 'ok'], ['test_push', 'ok'], ['delete_passkey', 'ok'], ['test_push', 'denied'], ['disable', 'blocked'], ['disable', 'ok'],
+    ['apns', 'invalid_apns_key'], ['apns', 'ok'], ['pair', 'ok'], ['delete_device', 'ok'], ['delete_device', 'unknown_device'],
   ].filter(([detail, result]) => !adminRecords.some((r) => r.detail === detail && r.result === result));
   const auditRaw = fs.existsSync(auditFile) ? fs.readFileSync(auditFile, 'utf8') : '';
   record(
@@ -1717,6 +2329,8 @@ try {
     ...Object.entries(seeds).map(([key, value]) => [`TOTP-Geheimnis ${key}`, value]),
     ['falscher Agentenschlüssel', wrongAgentKey],
     ...remoteSecrets.map(([label, value], index) => [`${label} ${index + 1}`, value]),
+    ...apnsKeyParts.map((value, index) => [`APNs-Schlüssel (.p8) Teil ${index + 1}`, value]),
+    ...phonePrivateKeys.map((value, index) => [`iPhone-Schlüssel (privat) ${index + 1}`, value]),
     ...mocks.issuedSecrets().map((value, index) => [`Sitzungswert ${index + 1}`, value]),
   ];
   const withKey = agentKey ? [...named, ['Agentenschlüssel', agentKey]] : named;
@@ -1728,12 +2342,22 @@ try {
     ['MCP-Antworten', agentVisible.join('\n'), withKey, true],
     ['MCP-Server stderr', fs.existsSync(logs.mcp) ? fs.readFileSync(logs.mcp, 'utf8') : '', withKey, false],
     ['Broker-Log', fs.existsSync(logs.broker) ? fs.readFileSync(logs.broker, 'utf8') : '', withKey, false],
-    ['Broker-Steuerantworten (ohne create_agent_key/totp_code/copy_secret)', broker.control.filter((entry) => !APP_ONLY_OPS.has(entry.op)).map((entry) => entry.line).join('\n'), withKey, true],
-    ['Mock-Logs', `${fs.readFileSync(logs.mocks, 'utf8')}\n${JSON.stringify(Object.fromEntries(['payload', 'directus', 'form', 'passkey', 'bearer'].map((key) => [key, mocks[key].requests])))}`, withKey, true],
+    ['Broker-Steuerantworten (ohne create_agent_key/totp_code/copy_secret/remote_enroll/remote_pair)', broker.control.filter((entry) => !APP_ONLY_OPS.has(entry.op)).map((entry) => entry.line).join('\n'), withKey, true],
+    [
+      'Mock-Logs',
+      `${fs.readFileSync(logs.mocks, 'utf8')}\n${JSON.stringify(Object.fromEntries(['payload', 'directus', 'form', 'passkey', 'bearer'].map((key) => [key, mocks[key].requests])))}\n${JSON.stringify(apns.pushes)}`,
+      withKey,
+      true,
+    ],
     ['Audit-Protokoll', fs.existsSync(auditFile) ? fs.readFileSync(auditFile, 'utf8') : '', withKey, true],
     ['Prozessargumente und Umgebung (ps -E, ohne Agentenschlüssel)', spawnSync('ps', ['-axwwE', '-o', 'command='], { encoding: 'utf8', maxBuffer: 64 << 20 }).stdout, keyless, true],
     ['Zwischenablage', spawnSync('pbpaste', { encoding: 'utf8' }).stdout ?? '', withKey, false],
-    ['finksafe-cli-Ausgaben', cliOutput.join('\n'), [['adminPassword', S.adminPassword], ['adminWrong', S.adminWrong], ['cliNtfyToken', S.cliNtfyToken]], true],
+    [
+      'finksafe-cli-Ausgaben',
+      cliOutput.join('\n'),
+      [['adminPassword', S.adminPassword], ['adminWrong', S.adminWrong], ['cliNtfyToken', S.cliNtfyToken], ...apnsKeyParts.map((value, index) => [`APNs-Schlüssel (.p8) Teil ${index + 1}`, value])],
+      true,
+    ],
     [
       'Unified Log (finksafe*, Finksafe, node)',
       spawnSync('log', ['show', '--last', `${minutes}m`, '--style', 'compact', '--predicate', 'process BEGINSWITH "finksafe" OR process == "Finksafe" OR process == "node"'], {
@@ -1827,6 +2451,7 @@ try {
   record('Aufräumen: kein e2e-Eintrag im Schlüsselbund', gone.status !== 0);
   await mocks?.close();
   await ntfy?.close();
+  await apns?.close();
 }
 
 const failed = results.filter((result) => !result.ok);
