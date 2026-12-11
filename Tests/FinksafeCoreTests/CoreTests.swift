@@ -177,14 +177,17 @@ final class TemplateAndRoutingTests: XCTestCase {
     }
 
     func testPathValidationAndGlobs() {
-        for path in ["/api/pages", "/api/pages/64f0", "/zones/example.com/rrsets/@/A", "/"] {
+        for path in ["/api/pages", "/api/pages/64f0", "/zones/example.com/rrsets/@/A", "/", "/api/0/projects/org/app/issues/"] {
             XCTAssertTrue(Routing.isValidPath(path), path)
         }
-        for path in ["api", "//evil.example/x", "/../x", "/a/./b", "/a?b=1", "/a#b", "/a b", "/%2e%2e", "/a/", "/a\r\nb"] {
+        for path in ["api", "//evil.example/x", "/../x", "/a/./b", "/a?b=1", "/a#b", "/a b", "/%2e%2e", "/a//", "//", "/a//b/", "/../", "/a\r\nb"] {
             XCTAssertFalse(Routing.isValidPath(path), path)
         }
         XCTAssertTrue(Routing.matches(glob: "/api/**", path: "/api/pages/1"))
         XCTAssertTrue(Routing.matches(glob: "/api/**", path: "/api"))
+        XCTAssertTrue(Routing.matches(glob: "/api/**", path: "/api/pages/"))
+        XCTAssertEqual(Routing.url(base: URL(string: "https://sentry.io/api/0")!, path: "/organizations/x/issues/", query: [])?.absoluteString,
+                       "https://sentry.io/api/0/organizations/x/issues/")
         XCTAssertFalse(Routing.matches(glob: "/api/**", path: "/admin"))
         XCTAssertTrue(Routing.matches(glob: "/items/*", path: "/items/x"))
         XCTAssertFalse(Routing.matches(glob: "/items/*", path: "/items/x/y"))

@@ -52,7 +52,12 @@ public enum Routing {
     public static func isValidPath(_ path: String) -> Bool {
         guard path.hasPrefix("/"), path.count <= 1024 else { return false }
         if path == "/" { return true }
-        let segments = path.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
+        // Ein einzelner Schrägstrich am Ende ist erlaubt: manche APIs (Sentry,
+        // Django REST) kennen ihre Routen nur so. Leere Segmente mitten im Pfad
+        // und doppelte Schrägstriche am Ende bleiben verboten.
+        guard !path.hasSuffix("//") else { return false }
+        let trimmed = path.hasSuffix("/") ? path.dropLast() : Substring(path)
+        let segments = trimmed.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
         return segments.allSatisfy { segment in
             !segment.isEmpty && segment != "." && segment != ".." && segment.allSatisfy(pathCharacters.contains)
         }
