@@ -62,8 +62,7 @@ bleibt unverändert.
 | --- | --- | --- |
 | Bestätigen | `bestaetigen.html` | Bestätigungsdialog „Not-Aus auslösen?“ mit „Not-Aus auslösen“ (rot) und „Abbrechen“; keine Face ID |
 | Aktiv | `aktiv.html` | an Stelle des Knopfs die Karte „Not-Aus aktiv“: seit wann, ausgelöst laut welchem Gerät, die Instanzen mit Plattform und „bestätigt 14:32“ (grün) oder „noch nicht erreicht“ (orange, mit „zuletzt abgeglichen“), darunter „Aufheben“ |
-| Aufheben | `aufheben.html` | Rückfrage „Not-Aus aufheben?“ mit „Mit Face ID aufheben“ |
-| Face ID | `aufheben-face-id.html` | Face-ID-Anzeige des Systems, „Aufheben“ wartet |
+| Face ID | `aufheben-face-id.html` | „Aufheben“ fragt ohne Rückfrage direkt Face ID ab (wie Touch ID auf dem Mac); Face-ID-Anzeige des Systems, „Aufheben“ wartet |
 | Mac nicht erreichbar | `mac-nicht-erreichbar.html` | der Not-Aus-Knopf über „Mac nicht erreichbar“; Hinweis, dass der Not-Aus dann direkt an die anderen Instanzen geht |
 | Ohne Kopplung | `ohne-kopplung.html` | Kopplungsseite mit ausgegrautem Knopf und dem Hinweis „Mit Mac koppeln“ |
 
@@ -90,6 +89,6 @@ wie es ist.
 | Aktiv, iPhone | Not-Aus aktiv · seit 14:32 · ausgelöst laut <Gerät> |
 | Aktiv, Mac | Not-Aus aktiv seit 14:32, ausgelöst laut <Gerät> |
 | Instanz | bestätigt <Zeit> · noch nicht erreicht · zuletzt abgeglichen <Zeit> |
-| Aufheben, Rückfrage | Not-Aus aufheben? – Der Not-Aus endet auf allen Instanzen. Danach ist alles gesperrt wie nach einem Neustart; Agenten brauchen eine neue Freigabe. |
+| Aufheben, Face ID | Not-Aus auf allen Instanzen aufheben |
 | Ohne Kopplung | Mit Mac koppeln |
 | Protokoll | Not-Aus · Not-Aus aufgehoben |

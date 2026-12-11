@@ -15,6 +15,7 @@ struct PairingView: View {
                     if let link = model.pairLink {
                         confirmation(link)
                     } else {
+                        emergency
                         steps
                         actions
                     }
@@ -50,6 +51,16 @@ struct PairingView: View {
                 .multilineTextAlignment(.center)
         }
         .padding(.top, 12)
+    }
+
+    /// The Not-Aus needs a pairing: greyed out until then.
+    private var emergency: some View {
+        VStack(spacing: 8) {
+            EmergencyButton(enabled: false) {}
+            Text("Mit Mac koppeln")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
     }
 
     private var steps: some View {
