@@ -102,6 +102,8 @@ func auditActionLabel(_ action: String) -> String {
     case "exec": return "Befehl ausgeführt"
     case "command_remember": return "Befehl gemerkt"
     case "command_forget": return "Befehl vergessen"
+    case "notaus": return "Not-Aus"
+    case "notaus_lift": return "Not-Aus aufgehoben"
     default: return action
     }
 }
@@ -124,7 +126,7 @@ func auditResultColor(_ result: String?) -> Color? {
     }
     switch result {
     case "ok", "success", "unlocked": return .green
-    case "denied": return .red
+    case "denied", "emergency_stop", "triggered": return .red
     case "locked", "expired", "timeout", "not_granted": return .orange
     default: return result.hasPrefix("invalid") || result == "secret_in_arguments" ? .red : nil
     }

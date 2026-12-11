@@ -17,6 +17,11 @@ enum ShotRenderer {
             render(CommandApprovalView(request: request) { _ in }, model, nil, dir.appending(path: "command-sheet-\(request.id).png"))
         }
         render(PendingRequestBanner().frame(width: 900), model, nil, dir.appending(path: "request-banner.png"))
+        var stoppedReply = sampleReply
+        stoppedReply["notaus"] = sampleEmergency
+        if let stopped = VaultStatus(reply: stoppedReply) {
+            render(EmergencyBanner().frame(width: 900), AppModel(preview: stopped), nil, dir.appending(path: "notaus-banner.png"))
+        }
         for selected in ["doctl", "psql"] {
             let feed = ToolboxFeed(preview: tools, selection: selected)
             let view = HStack(spacing: 0) {
@@ -113,6 +118,22 @@ enum ShotRenderer {
                              "persists": "~/.docker/config.json"]],
                 ["id": "access", "agent": ["name": "Claude Code", "verified": true], "entries": ["do"],
                  "entry_names": ["DigitalOcean Team"], "minutes": 30, "expires_in": 412, "reason": "Droplets auflisten"],
+            ],
+        ]
+    }
+
+    private static var sampleEmergency: [String: Any] {
+        let iso = ISO8601DateFormatter()
+        let triggered = iso.string(from: Date().addingTimeInterval(-300))
+        return [
+            "active": true, "time": triggered, "device_id": "phone", "device_name": "Martins iPhone", "via": "iphone", "version": 4,
+            "instances": [
+                ["id": "mac", "name": "Martins MacBook Pro", "platform": "macos", "self": true, "confirmed": true,
+                 "confirmed_at": triggered, "last_seen": triggered, "origin": NSNull()],
+                ["id": "build", "name": "build-01", "platform": "linux", "self": false, "confirmed": true,
+                 "confirmed_at": triggered, "last_seen": triggered, "origin": "https://build-01.tailnet.ts.net"],
+                ["id": "nas", "name": "nas", "platform": "linux", "self": false, "confirmed": false, "confirmed_at": NSNull(),
+                 "last_seen": iso.string(from: Date().addingTimeInterval(-2400)), "origin": NSNull()],
             ],
         ]
     }
