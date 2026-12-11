@@ -5,9 +5,12 @@ import Foundation
 import Glibc
 
 let linuxUsage = """
-finksafe-cli – Finksafe auf Linux verwalten. Nur für root und Mitglieder der Gruppe finksafe-admin; Agenten laufen unter
-anderen Benutzern und nutzen den MCP-Server mit ihrem Agentenschlüssel. Geheimnisse nie als Argument: verdeckte Eingabe
-oder --stdin (eine Zeile je Geheimnis).
+finksafe-cli – Finksafe auf Linux verwalten. Die Verwaltung ist nur für root und Mitglieder der Gruppe finksafe-admin;
+Agenten laufen unter anderen Benutzern und nutzen den MCP-Server oder run/toolbox, jeweils mit ihrem Agentenschlüssel.
+Geheimnisse nie als Argument: verdeckte Eingabe oder --stdin (eine Zeile je Geheimnis).
+
+\(commandsUsage)
+      Befehle laufen als Dienstbenutzer finksafe, nicht als Benutzer des Agenten.
 
   finksafe-cli status
   finksafe-cli entry list
@@ -20,10 +23,12 @@ oder --stdin (eine Zeile je Geheimnis).
   finksafe-cli key revoke <id>
   finksafe-cli requests                      offene Anfragen von Agenten
   finksafe-cli approve <anfrage-id> [--minutes 5..60]
+  finksafe-cli approve <anfrage-id> [--remember] [--yes]   Befehl bestätigen (zeigt ihn, fragt nach); --remember merkt ihn
   finksafe-cli deny <anfrage-id>
   finksafe-cli grants | lock                 laufende Freigaben anzeigen | alle beenden
-  finksafe-cli audit [--limit N]
-  finksafe-cli plugins
+  finksafe-cli commands <eintrag>            gemerkte Befehle eines Eintrags (laufen ohne Rückfrage)
+  finksafe-cli commands forget <eintrag> <id>
+  finksafe-cli log [--commands] [--limit N]  Protokoll (--commands: nur Befehle); auch: audit
 
   finksafe-cli remote status | setup [--host <rechner>.ts.net] [--port 47124] [--ntfy-server URL] [--ntfy-topic THEMA]
                                      [--ntfy-token | --clear-ntfy-token] [--no-serve]
@@ -35,6 +40,9 @@ oder --stdin (eine Zeile je Geheimnis).
 
   --stdin                  Geheimnisse (und ntfy-Token) zeilenweise von stdin statt verdeckt vom Terminal
   FINKSAFE_ADMIN_SOCKET    Admin-Socket des Brokers (Standard /run/finksafe/admin.sock)
+  FINKSAFE_BROKER          Anfrageport für run/toolbox (Standard 127.0.0.1:47123)
+  FINKSAFE_AGENT_KEY       Agentenschlüssel (run/toolbox): Name im Protokoll bestätigt; gibt Einträge für gemerkte Befehle frei
+  FINKSAFE_AGENT_NAME      Name im Protokoll ohne Schlüssel (nicht bestätigt)
 """
 
 let adminSocketPath = ProcessInfo.processInfo.environment["FINKSAFE_ADMIN_SOCKET"] ?? "/run/finksafe/admin.sock"
@@ -214,13 +222,27 @@ func runManagement() {
     case "requests": printRequests(statusReply())
     case "approve", "deny":
         let minutes = value("--minutes")
+        let remember = flag("--remember")
+        let yes = flag("--yes")
         guard let id = arguments.first, arguments.count == 1 else { fail("\(command) <anfrage-id> – die id zeigt finksafe-cli requests", code: 64) }
+        guard command == "approve" || (minutes == nil && !remember) else { fail("--minutes und --remember nur bei approve", code: 64) }
+        let request = (statusReply()["pending_requests"] as? [[String: Any]] ?? []).first { string($0["id"]) == id }
+        if command == "approve", let request, let shown = request["command"] as? [String: Any] {
+            // A command is confirmed exactly as it will run.
+            guard minutes == nil else { fail("--minutes gilt nicht für Befehle (--remember merkt ihn für den Eintrag)", code: 64) }
+            printCommandRequest(request, shown)
+            guard yes || confirm(remember ? "Ausführen und für „\(string(shown["entry_name"]))“ merken?" : "Einmal ausführen?") else {
+                fail("abgebrochen (ohne Terminal: --yes)", code: 1)
+            }
+            op("command_approve", ["request": id, "remember": remember])
+            print(remember ? "✓ Bestätigt und gemerkt – läuft künftig ohne Rückfrage, solange der Eintrag freigegeben ist" : "✓ Einmal bestätigt")
+            return
+        }
+        guard !remember else { fail("--remember nur für Befehle", code: 64) }
         var params: [String: Any] = ["id": id]
         if command == "approve", let minutes {
             guard let number = Int(minutes), (5...60).contains(number) else { fail("--minutes 5 bis 60", code: 64) }
             params["minutes"] = number
-        } else if minutes != nil {
-            fail("--minutes nur bei approve", code: 64)
         }
         op(command == "approve" ? "approve_request" : "deny_request", params)
         print(command == "approve" ? "✓ Freigegeben\(params["minutes"].map { " für \($0) Minuten" } ?? "")" : "✓ Abgelehnt")
@@ -228,7 +250,7 @@ func runManagement() {
     case "lock":
         op("lock")
         print("✓ Alle Freigaben beendet")
-    case "audit": printAudit()
+    case "audit": logCommand()
     case "plugins":
         for plugin in (statusReply()["plugins"] as? [[String: Any]] ?? []) {
             print("\(string(plugin["id"]))  \(string(plugin["name"]))")
@@ -274,30 +296,40 @@ private func printGrants(_ status: [String: Any]) {
     }
 }
 
+private func printCommandRequest(_ request: [String: Any], _ command: [String: Any]) {
+    let agent = request["agent"] as? [String: Any] ?? [:]
+    let verified = agent["verified"] as? Bool == true ? "" : " (Name nicht bestätigt)"
+    print("\(string(request["id"]))  \(string(agent["name"]))\(verified) möchte einen Befehl mit „\(string(command["entry_name"]))“ ausführen:")
+    print("    \(shellLine(command["argv_display"] as? [String] ?? []))")
+    var secret: [String] = []
+    if let keys = command["env_keys"] as? [String], !keys.isEmpty { secret.append("Umgebung \(keys.joined(separator: ", "))") }
+    if command["stdin"] as? Bool == true { secret.append("stdin") }
+    if let files = command["files"] as? [String], !files.isEmpty { secret.append("Dateien \(files.joined(separator: ", "))") }
+    if !secret.isEmpty { print("    Anmeldung über: \(secret.joined(separator: " · "))") }
+    if let tool = command["tool"] as? String { print("    Werkzeug: \(tool)") }
+    if let cwd = command["cwd"] as? String { print("    Verzeichnis: \(cwd)") }
+    for risk in command["risks"] as? [[String: Any]] ?? [] { print("    ⚠ \(string(risk["text"]))") }
+    if let persists = command["persists"] as? String { print("    ⚠ Speichert die Anmeldung in \(persists) – dort kann ein Agent sie lesen") }
+    if let reason = request["reason"] as? String, !reason.isEmpty { print("    Grund: \(reason)") }
+    print("    Läuft als Dienstbenutzer finksafe.")
+}
+
 private func printRequests(_ status: [String: Any]) {
     let pending = status["pending_requests"] as? [[String: Any]] ?? []
     guard !pending.isEmpty else { return print("Keine offenen Anfragen.") }
     for request in pending {
+        let id = string(request["id"])
+        if let command = request["command"] as? [String: Any] {
+            printCommandRequest(request, command)
+            print("    läuft ab in \(minutes(request["expires_in"]))  →  finksafe-cli approve \(id) [--remember] | deny \(id)")
+            continue
+        }
         let agent = request["agent"] as? [String: Any] ?? [:]
         let verified = agent["verified"] as? Bool == true ? "" : " (Name nicht bestätigt)"
         let names = (request["entry_names"] as? [String] ?? []).joined(separator: ", ")
-        print("\(string(request["id"]))  \(string(agent["name"]))\(verified) möchte \(names) für \((request["minutes"] as? NSNumber)?.intValue ?? 0) min")
+        print("\(id)  \(string(agent["name"]))\(verified) möchte \(names) für \((request["minutes"] as? NSNumber)?.intValue ?? 0) min")
         if let reason = request["reason"] as? String, !reason.isEmpty { print("    Grund: \(reason)") }
-        print("    läuft ab in \(minutes(request["expires_in"]))  →  finksafe-cli approve \(string(request["id"])) | deny \(string(request["id"]))")
-    }
-}
-
-private func printAudit() {
-    let limit = value("--limit").map { Int($0) ?? -1 } ?? 50
-    guard (1...1000).contains(limit) else { fail("--limit 1 bis 1000", code: 64) }
-    let answer = op("audit_log", ["limit": limit])
-    let integrity = string(answer["integrity"])
-    print("Audit-Log: \((answer["total"] as? NSNumber)?.intValue ?? 0) Einträge, Prüfkette \(integrity == "ok" ? "intakt" : integrity)")
-    for record in answer["records"] as? [[String: Any]] ?? [] {
-        let actor = record["actor"] as? [String: Any] ?? [:]
-        let entry = (record["entry"] as? [String: Any]).map { "  „\(string($0["name"]))“" } ?? ""
-        let detail = (record["detail"] as? String).map { "  \($0)" } ?? ""
-        print("\(string(record["time"]))  \(string(actor["name"]))  \(string(record["action"]))\(entry)\(detail)  → \(string(record["result"]))")
+        print("    läuft ab in \(minutes(request["expires_in"]))  →  finksafe-cli approve \(id) | deny \(id)")
     }
 }
 

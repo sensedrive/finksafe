@@ -1,0 +1,10 @@
+{
+  "id": "vercel",
+  "name": "Vercel (vercel)",
+  "binaries": ["vercel"],
+  "plugins": ["zugang", "bearer-api"],
+  "env": { "VERCEL_TOKEN": "{{token}}" },
+  "install": { "npm": "vercel" },
+  "examples": [["vercel", "whoami"], ["vercel", "deploy", "--prod"]],
+  "help": "Token über VERCEL_TOKEN. Nicht „vercel login“ verwenden – das speichert den Zugang."
+}

@@ -30,7 +30,8 @@ case "production":
     profile = .production
 case "e2e":
     guard let runID = option("--run-id"),
-          let e2e = BrokerProfile.endToEnd(runID: runID, extraPlugins: option("--plugins-dir").map { URL(fileURLWithPath: $0, isDirectory: true) })
+          let e2e = BrokerProfile.endToEnd(runID: runID, extraPlugins: option("--plugins-dir").map { URL(fileURLWithPath: $0, isDirectory: true) },
+                                            extraToolbox: option("--toolbox-dir").map { URL(fileURLWithPath: $0, isDirectory: true) })
     else { fail("e2e profile needs --run-id [a-z0-9]{1,32}", code: 64) }
     profile = e2e
 default:
@@ -166,7 +167,7 @@ func answer(_ request: JSON) async -> JSON {
         let status: String
         switch await grants.run(entry: entry.id, { await engine.check(entry) }) {
         case .completed(let result):
-            status = [.success, .invalidCredentials].contains(result) ? result.rawValue : "unavailable"
+            status = [.success, .invalidCredentials, .notSupported].contains(result) ? result.rawValue : "unavailable"
         case .denied(let reason):
             status = reason.rawValue
         }
@@ -226,6 +227,13 @@ func answer(_ request: JSON) async -> JSON {
 
     case "request_access":
         return await requestAccess(request, actor: actor, record: record)
+
+    case "exec":
+        return await execCommand(request, actor: actor, record: record)
+
+    case "toolbox":
+        record(nil, "\(toolbox.count) Werkzeuge", "ok")
+        return toolboxJSON()
 
     case "remote_admin":
         return await remoteAdmin(request, record: record)
@@ -332,6 +340,7 @@ func statusPayload() -> [String: JSON] {
         return .object([
             "id": .string(entry.id), "name": .string(entry.name), "plugin": .string(entry.plugin),
             "values": .object(values), "secrets": .object(secrets), "passkeys": .object(passkeys), "granted": .bool(granted),
+            "commands": rememberedJSON(entry),
         ])
     }
     let activeGrants = grants.active().map { item -> JSON in
@@ -399,7 +408,10 @@ func handle(_ request: JSON, actor: JSON = appActor) -> JSON {
         let before: Int? = if case .number(let value)? = request["before_seq"] { Int(value) } else { nil }
         let entry: String? = if case .string(let value)? = request["entry"] { value } else { nil }
         let agent: String? = if case .string(let value)? = request["agent"] { value } else { nil }
-        let page = audit.page(limit: limit, beforeSeq: before, entry: entry, agent: agent)
+        let actions: Set<String>? = if case .array(let items)? = request["actions"] {
+            Set(items.compactMap { if case .string(let value) = $0 { value } else { nil } })
+        } else { nil }
+        let page = audit.page(limit: limit, beforeSeq: before, entry: entry, agent: agent, actions: actions)
         return .object([
             "ok": .bool(true), "integrity": .string(page.integrity.rawValue),
             "broken_at": page.brokenAt.map { .number(Double($0)) } ?? .null,
@@ -626,7 +638,8 @@ func handle(_ request: JSON, actor: JSON = appActor) -> JSON {
 /// App actions in the audit log; names come from the vault state before the action (deletions).
 func auditAppAction(_ request: JSON, _ response: JSON, before: VaultData, started: Date, actor: JSON = appActor) {
     // Approvals and denials write their own records (with the requesting agent).
-    guard case .string(let op)? = request["op"], !["status", "audit_log", "delete_vault", "approve_request", "deny_request", "sync_status"].contains(op) else { return }
+    guard case .string(let op)? = request["op"], !["status", "audit_log", "delete_vault", "approve_request", "deny_request", "sync_status",
+                                                      "command_approve", "command_forget", "toolbox"].contains(op) else { return }
     let after = vault.snapshot()
     func entry(_ id: String?) -> (id: String, name: String)? {
         guard let id, let found = after.entries.first(where: { $0.id == id }) ?? before.entries.first(where: { $0.id == id }) else { return nil }

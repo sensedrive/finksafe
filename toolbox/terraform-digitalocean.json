@@ -1,0 +1,10 @@
+{
+  "id": "terraform-digitalocean",
+  "name": "Terraform / OpenTofu (DigitalOcean)",
+  "binaries": ["terraform", "tofu"],
+  "plugins": ["digitalocean"],
+  "env": { "DIGITALOCEAN_TOKEN": "{{token}}", "TF_VAR_do_token": "{{token}}", "TF_IN_AUTOMATION": "1" },
+  "install": { "brew": "opentofu" },
+  "examples": [["terraform", "plan", "-input=false"], ["tofu", "plan", "-input=false"]],
+  "help": "Token für den digitalocean-Provider über DIGITALOCEAN_TOKEN, zusätzlich als Variable do_token (TF_VAR_do_token). Achtung: Werte von Variablen können im State landen."
+}

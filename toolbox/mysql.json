@@ -1,0 +1,13 @@
+{
+  "id": "mysql",
+  "name": "MySQL / MariaDB (mysql, mysqldump, mariadb …)",
+  "binaries": ["mysql", "mysqldump", "mysqladmin", "mysqlshow", "mariadb", "mariadb-dump", "mariadb-admin"],
+  "plugins": ["mysql"],
+  "env": { "MYSQL_HOST": "{{host}}", "MYSQL_TCP_PORT": "{{port}}", "MYSQL_PWD": "{{password}}" },
+  "install": { "brew": "mysql-client", "apt": "default-mysql-client" },
+  "examples": [
+    ["mysql", "--user={{user}}", "--execute=select version()"],
+    ["mysqldump", "--user={{user}}", "--single-transaction", "--no-data", "{{database}}"]
+  ],
+  "help": "Host und Port über MYSQL_HOST und MYSQL_TCP_PORT, Passwort über MYSQL_PWD (bei MySQL veraltet, funktioniert aber in MySQL 8/9 und MariaDB). Benutzer und Datenbank gibst du als Argument an: --user={{user}} und {{database}}. Homebrew installiert mysql-client ohne Verknüpfung: danach „brew link --force mysql-client“."
+}

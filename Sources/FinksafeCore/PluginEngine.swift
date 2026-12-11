@@ -9,6 +9,8 @@ public enum CheckResult: String, Sendable {
     case unavailable
     case notConfigured = "not_configured"
     case loginFailed = "login_failed"
+    /// Plugin without HTTP (`base`): nothing to check, the entry serves commands only.
+    case notSupported = "not_supported"
 }
 
 public enum EngineFailure: Error, Equatable, CustomStringConvertible {
@@ -18,6 +20,7 @@ public enum EngineFailure: Error, Equatable, CustomStringConvertible {
     case loginFailed(String)
     case unavailable(String)
     case invalidRequest(String)
+    case notSupported
 
     public var status: String {
         switch self {
@@ -26,6 +29,7 @@ public enum EngineFailure: Error, Equatable, CustomStringConvertible {
         case .invalidCredentials: "invalid_credentials"
         case .loginFailed: "login_failed"
         case .unavailable: "unavailable"
+        case .notSupported: "not_supported"
         }
     }
 
@@ -34,6 +38,7 @@ public enum EngineFailure: Error, Equatable, CustomStringConvertible {
         case .unknownEntry: "unknown entry"
         case .notConfigured(let detail), .loginFailed(let detail), .unavailable(let detail), .invalidRequest(let detail): "\(status): \(detail)"
         case .invalidCredentials: "invalid credentials"
+        case .notSupported: "plugin has no HTTP routes"
         }
     }
 
@@ -43,6 +48,7 @@ public enum EngineFailure: Error, Equatable, CustomStringConvertible {
         case .invalidCredentials: .invalidCredentials
         case .loginFailed, .invalidRequest: .loginFailed
         case .unavailable: .unavailable
+        case .notSupported: .notSupported
         }
     }
 }
@@ -335,6 +341,7 @@ public final class PluginEngine: @unchecked Sendable {
 
     private func context(_ entry: VaultEntry) throws -> Context {
         guard let plugin = plugins[entry.plugin] else { throw EngineFailure.notConfigured("unknown plugin \(entry.plugin)") }
+        guard plugin.hasHTTP else { throw EngineFailure.notSupported }
         for field in plugin.fields where field.required && field.type != .passkey && value(field.key, entry, plugin) == nil {
             throw EngineFailure.notConfigured(field.key)
         }

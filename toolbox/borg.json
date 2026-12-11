@@ -1,0 +1,13 @@
+{
+  "id": "borg",
+  "name": "Backups mit BorgBackup",
+  "binaries": ["borg"],
+  "plugins": ["zugang"],
+  "env": { "BORG_REPO": "{{url}}", "BORG_PASSPHRASE": "{{password}}" },
+  "install": { "brew": "borgbackup", "apt": "borgbackup" },
+  "examples": [
+    ["borg", "list"],
+    ["borg", "create", "--stats", "::app-{now}", "/srv/app"]
+  ],
+  "help": "Adresse des Eintrags als Repository (BORG_REPO, z. B. ssh://user@host/./backup), Passphrase über BORG_PASSPHRASE."
+}

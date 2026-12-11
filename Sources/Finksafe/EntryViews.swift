@@ -80,6 +80,9 @@ struct EntryDetailView: View {
                 } else if let checkResult {
                     CheckResultLabel(result: checkResult)
                 }
+                if !entry.commands.isEmpty {
+                    RememberedCommandsView(entry: entry)
+                }
                 EntryRecentActivity(entryID: entry.id)
             }
             .padding(24)
@@ -135,15 +138,17 @@ struct EntryDetailView: View {
         HStack {
             Button("Bearbeiten", systemImage: "pencil", action: onEdit)
                 .disabled(!model.status.vaultReadable)
-            Button("Verbindung testen", systemImage: "checkmark.shield") {
-                Task {
-                    checking = true
-                    checkResult = await model.checkEntry(entry.id)
-                    checking = false
+            if plugin?.http != false {
+                Button("Verbindung testen", systemImage: "checkmark.shield") {
+                    Task {
+                        checking = true
+                        checkResult = await model.checkEntry(entry.id)
+                        checking = false
+                    }
                 }
+                .disabled(checking || plugin?.hasCheck == false)
+                .help(plugin?.hasCheck == false ? "Dieses Plugin hat keine Login-Prüfung." : "Login einmal gegen die Seite prüfen")
             }
-            .disabled(checking || plugin?.hasCheck == false)
-            .help(plugin?.hasCheck == false ? "Dieses Plugin hat keine Login-Prüfung." : "Login einmal gegen die Seite prüfen")
             Button("Für 1 Stunde freigeben", systemImage: "lock.open") {
                 Task { await model.grant([entry.id], reason: grantReason([entry.name])) }
             }
@@ -151,6 +156,70 @@ struct EntryDetailView: View {
             Button("Löschen", systemImage: "trash", role: .destructive) { confirmDelete = true }
         }
         .disabled(!model.brokerRunning)
+    }
+}
+
+/// „Gemerkte Befehle“: commands that run without asking while the entry is granted.
+struct RememberedCommandsView: View {
+    @EnvironmentObject private var model: AppModel
+    let entry: Entry
+    @State private var forgetting: Set<String> = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Gemerkte Befehle").font(.headline)
+            Text("Laufen ohne Rückfrage, solange der Eintrag freigegeben ist.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(entry.commands.enumerated()), id: \.element.id) { index, command in
+                    if index > 0 { Divider() }
+                    row(command)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                }
+            }
+            .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .controlBackgroundColor)))
+            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.secondary.opacity(0.2)))
+        }
+    }
+
+    private func row(_ command: RememberedCommand) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(command.commandLine)
+                    .font(.callout.monospaced())
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(usage(command))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 8)
+            Button("Vergessen", role: .destructive) {
+                Task {
+                    forgetting.insert(command.id)
+                    await model.forgetCommand(command, entry: entry)
+                    forgetting.remove(command.id)
+                }
+            }
+            .controlSize(.small)
+            .disabled(forgetting.contains(command.id) || !model.brokerRunning)
+            .help("Mit Touch ID vergessen – beim nächsten Mal wird wieder gefragt")
+        }
+    }
+
+    private func usage(_ command: RememberedCommand) -> String {
+        var parts: [String] = []
+        if let tool = command.tool { parts.append(tool) }
+        if let cwd = command.cwd { parts.append("in \(cwd)") }
+        parts.append(command.uses == 0 ? "noch nicht ausgeführt" : "\(command.uses)× ausgeführt")
+        if let lastUsed = command.lastUsed {
+            parts.append("zuletzt \(formatRelative(lastUsed))")
+        } else {
+            parts.append("gemerkt am \(formatDate(command.created))")
+        }
+        return parts.joined(separator: " · ")
     }
 }
 

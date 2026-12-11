@@ -1,0 +1,10 @@
+{
+  "id": "stripe",
+  "name": "Stripe (stripe)",
+  "binaries": ["stripe"],
+  "plugins": ["zugang", "bearer-api"],
+  "env": { "STRIPE_API_KEY": "{{token}}" },
+  "install": { "brew": "stripe/stripe-cli/stripe" },
+  "examples": [["stripe", "customers", "list", "--limit", "3"]],
+  "help": "API-Schlüssel über STRIPE_API_KEY (am besten ein eingeschränkter Schlüssel). Nicht „stripe login“ verwenden – das speichert den Zugang."
+}

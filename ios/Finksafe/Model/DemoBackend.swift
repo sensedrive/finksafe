@@ -1,7 +1,7 @@
 #if DEBUG
 import Foundation
 
-/// Sample Mac for screenshots and UI work: launch with `-demo YES` (optionally `-demoScreen request|grant|settings`).
+/// Sample Mac for screenshots and UI work: launch with `-demo YES` (optionally `-demoScreen request|command|grant|settings`).
 actor DemoBackend: Backend {
     static let pairing = Pairing(origin: URL(string: "https://macbook-pro-von-martin.tail2ee974.ts.net:47124")!,
                                  deviceID: "demo", name: "iPhone 17 Pro", mac: "macbook-pro-von-martin.tail2ee974.ts.net",
@@ -43,10 +43,16 @@ actor DemoBackend: Backend {
         return status
     }
 
-    func approve(request: String, reason: String) async throws -> Int {
+    func approve(request: String, remember: Bool?, reason: String) async throws -> Int {
         try await Task.sleep(for: .milliseconds(500))
         guard let index = base.pending.firstIndex(where: { $0.id == request }) else { throw APIError.server("not_pending") }
         let request = base.pending.remove(at: index)
+        if let command = request.command {
+            let line = command.argvDisplay.joined(separator: " ")
+            if remember == true { log("command_remember", detail: "\(command.entryName): \(line)", result: "ok") }
+            log("exec", detail: line, result: "exit 0")
+            return 0
+        }
         addGrant(entries: request.entries.map(\.name), minutes: request.minutes, source: "iPhone „iPhone 17 Pro“")
         log("approve_request", detail: "\(request.agent.name): \(request.entries.map(\.name).joined(separator: ", ")) · \(request.minutes) min", result: "approved")
         return request.minutes
@@ -89,13 +95,23 @@ actor DemoBackend: Backend {
     {"status":"ok","mac":"macbook-pro-von-martin.tail2ee974.ts.net","device":{"id":"demo","name":"iPhone 17 Pro"},
      "pending":[{"id":"r1","agent":{"name":"Claude Code","verified":true,"client":"claude-code"},
                  "entries":[{"id":"e2","name":"Hetzner Cloud","plugin":"Hetzner"},{"id":"e3","name":"DigitalOcean Prod","plugin":"DigitalOcean"}],
-                 "minutes":30,"reason":"Alte Snapshots prüfen und ungenutzte Volumes aufräumen","expires_in":274}],
+                 "minutes":30,"reason":"Alte Snapshots prüfen und ungenutzte Volumes aufräumen","expires_in":274},
+                {"id":"r2","kind":"command","agent":{"name":"Codex","verified":true,"client":"codex"},
+                 "entries":[{"id":"e6","name":"Registry finksmart","plugin":"Docker-Registry"}],
+                 "minutes":0,"reason":"Neues API-Image für tendr bauen und in die Registry schieben","expires_in":231,
+                 "command":{"entry":"e6","entry_name":"Registry finksmart","tool":"docker",
+                            "argv_display":["sh","-c","docker login registry.finksmart.de -u deploy --password-stdin && docker push registry.finksmart.de/tendr/api:1.4.2"],
+                            "env_keys":[],"stdin":true,"files":[],"cwd":"/Users/martin/PhpstormProjects/finksmart/tendr",
+                            "persists":"~/.docker/config.json",
+                            "risks":[{"code":"shell","text":"Führt beliebigen Code aus – kann das Geheimnis ausgeben"},
+                                     {"code":"persists","text":"Speichert die Anmeldung in ~/.docker/config.json – dort kann ein Agent sie lesen"}]}}],
      "grants":[{"id":"g1","source":"Touch ID am Mac","entries":["GitHub finksmart"],"remaining":1312}],
      "entries":[{"id":"e1","name":"GitHub finksmart","plugin":"github","plugin_name":"GitHub","granted":true,"remaining":1312},
                 {"id":"e2","name":"Hetzner Cloud","plugin":"hetzner","plugin_name":"Hetzner","granted":false,"remaining":null},
                 {"id":"e3","name":"DigitalOcean Prod","plugin":"digitalocean","plugin_name":"DigitalOcean","granted":false,"remaining":null},
                 {"id":"e4","name":"Cloudflare DNS","plugin":"cloudflare","plugin_name":"Cloudflare","granted":false,"remaining":null},
-                {"id":"e5","name":"Stripe Live","plugin":"stripe","plugin_name":"Stripe","granted":false,"remaining":null}],
+                {"id":"e5","name":"Stripe Live","plugin":"stripe","plugin_name":"Stripe","granted":false,"remaining":null},
+                {"id":"e6","name":"Registry finksmart","plugin":"docker-registry","plugin_name":"Docker-Registry","granted":false,"remaining":null}],
      "activity":[{"at":"2026-12-11T09:41:12Z","actor":"Claude Code","action":"request_access","entry":null,"detail":"Hetzner Cloud, DigitalOcean Prod · 30 min","result":"pending"},
                  {"at":"2026-12-11T09:32:40Z","actor":"Claude Code","action":"request","entry":"GitHub finksmart","detail":"GET /repos/finksmart/finksafe/pulls","result":"HTTP 200"},
                  {"at":"2026-12-11T09:30:05Z","actor":"Finksafe-App","action":"grant","entry":null,"detail":"GitHub finksmart · 30 min","result":"ok"},

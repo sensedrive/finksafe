@@ -1,0 +1,14 @@
+{
+  "plugin": "aws",
+  "scenarios": [
+    {
+      "name": "Ohne HTTP: Prüfen und Anfragen werden nicht unterstützt",
+      "entry": { "access_key_id": "AKIAFAKE0001", "secret_access_key": "FAKE-AWS-SECRET-0001", "region": "eu-central-1" },
+      "exchanges": [],
+      "actions": [
+        { "check": "not_supported" },
+        { "request": { "method": "GET", "path": "/" }, "expect_result": "not_supported" }
+      ]
+    }
+  ]
+}

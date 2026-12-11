@@ -1,0 +1,17 @@
+{
+  "id": "rclone",
+  "name": "rclone mit S3",
+  "binaries": ["rclone"],
+  "plugins": ["aws"],
+  "env": {
+    "RCLONE_CONFIG_S3_TYPE": "s3", "RCLONE_CONFIG_S3_PROVIDER": "AWS",
+    "RCLONE_CONFIG_S3_ACCESS_KEY_ID": "{{access_key_id}}", "RCLONE_CONFIG_S3_SECRET_ACCESS_KEY": "{{secret_access_key}}",
+    "RCLONE_CONFIG_S3_SESSION_TOKEN": "{{session_token}}", "RCLONE_CONFIG_S3_REGION": "{{region}}"
+  },
+  "install": { "brew": "rclone", "apt": "rclone" },
+  "examples": [
+    ["rclone", "lsd", "s3:"],
+    ["rclone", "copy", "/srv/app/backup", "s3:my-bucket/backup"]
+  ],
+  "help": "Das Remote „s3:“ ist über Umgebungsvariablen definiert (RCLONE_CONFIG_<REMOTE>_<OPTION>, siehe rclone.org/docs/#config-file); es landet nichts in rclone.conf. Andere Anbieter: RCLONE_CONFIG_S3_PROVIDER und RCLONE_CONFIG_S3_ENDPOINT als env setzen."
+}

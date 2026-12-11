@@ -35,6 +35,15 @@ final class AppModel: ObservableObject {
         }
     }
 
+    #if DEBUG
+    /// Sample status without a broker, for rendering views (see ShotRenderer).
+    init(preview: VaultStatus) {
+        status = preview
+        brokerRunning = true
+        brokerText = "Vorschau"
+    }
+    #endif
+
     // MARK: Broker lifecycle
 
     func startBroker() {
@@ -109,7 +118,8 @@ final class AppModel: ObservableObject {
 
     /// Reads the audit log. Waits until `auditInterval` has passed since the last `audit_log`; nil on cancellation or failure.
     /// Does not count as in flight, so `status` polling continues unchanged.
-    func auditLog(limit: Int, beforeSeq: Int? = nil, entry: String? = nil, agent: String? = nil) async -> AuditPage? {
+    func auditLog(limit: Int, beforeSeq: Int? = nil, entry: String? = nil, agent: String? = nil,
+                  actions: [String]? = nil) async -> AuditPage? {
         while true {
             let wait = lastAuditSend.addingTimeInterval(Self.auditInterval).timeIntervalSinceNow
             if wait <= 0 { break }
@@ -121,6 +131,7 @@ final class AppModel: ObservableObject {
         if let beforeSeq { message["before_seq"] = beforeSeq }
         if let entry { message["entry"] = entry }
         if let agent { message["agent"] = agent }
+        if let actions { message["actions"] = actions }
         guard let reply = await broker.request(message), reply["ok"] as? Bool == true else { return nil }
         return AuditPage(reply: reply)
     }
@@ -349,6 +360,31 @@ final class AppModel: ObservableObject {
 
     func denyRequest(_ request: PendingRequest) async {
         report(await call("deny_request", ["id": request.id]), success: "Anfrage von \(request.agentName) abgelehnt.")
+    }
+
+    /// Touch ID naming agent, program and entry, then `command_approve`. `remember` stores the command for the entry.
+    func approveCommand(_ request: PendingRequest, remember: Bool) async -> Bool {
+        guard let command = request.command else { return false }
+        let reason = "\(request.agentName): \(command.program) für „\(command.entryName)“ "
+            + (remember ? "ausführen und merken" : "einmal ausführen")
+        guard await authenticate(reason) else { return false }
+        return report(await call("command_approve", ["request": request.id, "remember": remember]),
+                      success: remember ? "Befehl ausgeführt und für „\(command.entryName)“ gemerkt."
+                                        : "Befehl einmal zugelassen.")
+    }
+
+    /// Touch ID, then `command_forget`: the command needs a confirmation again next time.
+    func forgetCommand(_ command: RememberedCommand, entry: Entry) async {
+        guard await authenticate("gemerkten Befehl „\(command.tool ?? command.argvDisplay.first ?? "")“ für „\(entry.name)“ vergessen")
+        else { return }
+        report(await call("command_forget", ["entry": entry.id, "command": command.id]),
+               success: "Befehl vergessen – beim nächsten Mal wird wieder gefragt.")
+    }
+
+    /// `toolbox`: every tool profile with install state and fitting entries; nil if the broker did not answer.
+    func toolbox() async -> [ToolInfo]? {
+        guard let reply = await send("toolbox", [:]), let tools = reply["tools"] as? [[String: Any]] else { return nil }
+        return tools.compactMap(ToolInfo.init)
     }
 
     // MARK: Synchronisation

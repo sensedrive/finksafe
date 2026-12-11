@@ -1,9 +1,12 @@
 import Foundation
 import UserNotifications
 
-/// APNs registration details and the actionable ACCESS_REQUEST category.
+/// APNs registration details and the actionable categories.
 enum Push {
+    /// Access requests: approve (opens the app, Face ID) or deny from the notification.
     static let category = "ACCESS_REQUEST"
+    /// Command requests: only „Ablehnen“; approving needs the command read in the app.
+    static let commandCategory = "COMMAND_REQUEST"
     static let approveAction = "APPROVE"
     static let denyAction = "DENY"
 
@@ -24,7 +27,8 @@ enum Push {
                                         options: [.destructive, .authenticationRequired],
                                         icon: UNNotificationActionIcon(systemImageName: "xmark"))
         let request = UNNotificationCategory(identifier: category, actions: [approve, deny], intentIdentifiers: [])
-        UNUserNotificationCenter.current().setNotificationCategories([request])
+        let command = UNNotificationCategory(identifier: commandCategory, actions: [deny], intentIdentifiers: [])
+        UNUserNotificationCenter.current().setNotificationCategories([request, command])
     }
 
     static func hex(_ token: Data) -> String {

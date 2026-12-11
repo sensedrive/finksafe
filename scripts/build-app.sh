@@ -32,10 +32,11 @@ BIN="$(swift build -c release --show-bin-path)"
 
 APP="build/Finksafe.app"
 rm -rf "$APP" build/bin
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/plugins" build/bin
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/plugins" "$APP/Contents/Resources/toolbox" build/bin
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 cp "$BIN/Finksafe" "$BIN/finksafe-broker" "$BIN/finksafe-cli" "$APP/Contents/MacOS/"
 cp plugins/*.json "$APP/Contents/Resources/plugins/"
+cp toolbox/*.json "$APP/Contents/Resources/toolbox/"
 cp "$BIN/finksafe-plugin-test" "$BIN/finksafe-keychain-probe" build/bin/
 
 codesign --force --sign "$IDENTITY" --options runtime $TIMESTAMP --identifier de.finksmart.finksafe.broker "$APP/Contents/MacOS/finksafe-broker"

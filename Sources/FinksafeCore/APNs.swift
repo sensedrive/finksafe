@@ -36,6 +36,18 @@ public enum APNs {
         ], extra: ["request_id": requestID])
     }
 
+    /// Alert payload for a command request (ADR 0006): no entry, tool or command text leaves the Mac; the app loads
+    /// the details over its signed channel. Own category: approving needs the detail view, not a notification button.
+    public static func commandPayload(requestID: String, agent: String) -> Data {
+        payload(aps: [
+            "alert": ["title": "Finksafe: Befehl angefragt", "body": "\(agent) möchte einen Befehl ausführen."],
+            "sound": "default",
+            "category": "COMMAND_REQUEST",
+            "interruption-level": "time-sensitive",
+            "thread-id": "finksafe-requests",
+        ], extra: ["request_id": requestID])
+    }
+
     public static func testPayload() -> Data {
         payload(aps: [
             "alert": ["title": "Finksafe: Testnachricht", "body": "Push-Nachrichten kommen an."],

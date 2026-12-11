@@ -1,0 +1,14 @@
+{
+  "id": "npm",
+  "name": "npm (Registry-Token)",
+  "binaries": ["npm"],
+  "plugins": ["zugang", "bearer-api"],
+  "env": { "NPM_TOKEN": "{{token}}", "NPM_CONFIG_USERCONFIG": "{{files.npmrc}}" },
+  "files": { "npmrc": "//registry.npmjs.org/:_authToken=${NPM_TOKEN}\n" },
+  "install": { "brew": "node", "apt": "npm" },
+  "examples": [
+    ["npm", "whoami"],
+    ["npm", "publish", "--access", "public"]
+  ],
+  "help": "Token über NPM_TOKEN; eine temporäre Benutzer-.npmrc (NPM_CONFIG_USERCONFIG) verweist darauf. Achtung: „npm install“ und „npm run“ führen Paket-Skripte aus, die das Token lesen können."
+}

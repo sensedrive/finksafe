@@ -1,0 +1,14 @@
+{
+  "plugin": "docker-registry",
+  "scenarios": [
+    {
+      "name": "Ohne HTTP: Prüfen und Anfragen werden nicht unterstützt",
+      "entry": { "registry": "registry.example.com", "username": "ci", "password": "FAKE-REGISTRY-0001" },
+      "exchanges": [],
+      "actions": [
+        { "check": "not_supported" },
+        { "request": { "method": "GET", "path": "/" }, "expect_result": "not_supported" }
+      ]
+    }
+  ]
+}

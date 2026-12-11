@@ -27,6 +27,9 @@ const CLI_BIN = path.join(ROOT, 'build/Finksafe.app/Contents/MacOS/finksafe-cli'
 const PROBE_BIN = path.join(ROOT, 'build/bin/finksafe-keychain-probe');
 const MCP_SERVER = path.join(ROOT, 'mcp/finksafe-mcp.mjs');
 const PLUGINS_DIR = path.join(ROOT, 'Tests/e2e/plugins');
+// Tool profiles for Befehle (fs-e2e-tool, fs-e2e-missing) and the stand-in tool itself, on the broker's PATH.
+const TOOLBOX_DIR = path.join(ROOT, 'Tests/e2e/toolbox');
+const TOOL_BIN = path.join(ROOT, 'Tests/e2e/bin');
 const BROKER_PORT = 47133;
 const PORTS = { payload: 47140, directus: 47141, form: 47142, passkey: 47143, bearer: 47144 };
 const NTFY_PORT = 47145;
@@ -36,7 +39,7 @@ const APNS_PORT = 47146;
 const APPROVAL_PORT = 47134;
 const APPROVAL_ORIGIN = `https://localhost:${APPROVAL_PORT}`;
 const VAULT_SERVICE = 'de.finksmart.finksafe.e2e.vault';
-const EXPECTED_TOOLS = ['check_login', 'list_entries', 'lock', 'request', 'request_access', 'unlock'];
+const EXPECTED_TOOLS = ['check_login', 'finksafe_exec', 'finksafe_toolbox', 'list_entries', 'lock', 'request', 'request_access', 'unlock'];
 // Control replies only the app sees (after Touch ID); everything else must be free of secrets.
 const APP_ONLY_OPS = new Set(['create_agent_key', 'totp_code', 'remote_enroll', 'remote_pair', 'copy_secret']);
 const withContainer = !process.argv.includes('--no-container');
@@ -84,6 +87,7 @@ const wrongAgentKey = `fsk_${crypto.randomBytes(32).toString('base64url')}`;
 const queryMarker = `q${crypto.randomBytes(8).toString('hex')}`;
 const bodyMarker = `b${crypto.randomBytes(8).toString('hex')}`;
 let agentKey = null;
+let execAgentKey = null; // agent key of the finksafe-cli run checks
 const remoteSecrets = []; // [label, value]: enrollment tokens and WebAuthn challenges, for the leak scan
 const cliOutput = []; // stdout and stderr of every finksafe-cli run, for the leak scan
 // The test .p8 (Apple's AuthKey_<id>.p8 is a PKCS#8 PEM of a P-256 key); the APNs mock verifies JWTs with its public key.
@@ -140,10 +144,10 @@ class Broker {
     this.#queue = [];
     this.#waiters = [];
     const stderr = fs.openSync(logs.broker, 'a');
-    const args = ['--profile', 'e2e', '--run-id', runId, '--plugins-dir', PLUGINS_DIR, '--audit-file', auditFile, '--admin-password', S.adminPassword];
+    const args = ['--profile', 'e2e', '--run-id', runId, '--plugins-dir', PLUGINS_DIR, '--toolbox-dir', TOOLBOX_DIR, '--audit-file', auditFile, '--admin-password', S.adminPassword];
     this.proc = spawn(BROKER_BIN, [...args, '--apns-endpoint', `http://127.0.0.1:${APNS_PORT}`], {
       stdio: ['pipe', 'pipe', stderr],
-      env: { PATH: '/usr/bin:/bin', HOME: os.homedir() },
+      env: { PATH: `${TOOL_BIN}:/usr/bin:/bin`, HOME: os.homedir() },
     });
     fs.closeSync(stderr);
     readline.createInterface({ input: this.proc.stdout }).on('line', (line) => {
@@ -249,10 +253,10 @@ async function claudeSession() {
  * session without a controlling terminal, so a password prompt can never reach the terminal running this test.
  * Async on purpose: the ntfy mock lives in this process and must answer test pushes meanwhile.
  */
-function cli(args, input = '') {
+function cli(args, input = '', extraEnv = {}) {
   return new Promise((resolve) => {
     const child = spawn(CLI_BIN, args, {
-      env: { PATH: '/usr/bin:/bin', HOME: os.homedir(), FINKSAFE_BROKER: `127.0.0.1:${BROKER_PORT}` },
+      env: { PATH: '/usr/bin:/bin', HOME: os.homedir(), FINKSAFE_BROKER: `127.0.0.1:${BROKER_PORT}`, ...extraEnv },
       stdio: ['pipe', 'pipe', 'pipe'],
       detached: true,
     });
@@ -620,7 +624,7 @@ try {
   const client = await connectMcp({ FINKSAFE_AGENT_NAME: 'E2E-Hauptagent' });
   const tools = await client.listTools();
   agentVisible.push(JSON.stringify(tools));
-  record('tools/list: list_entries, check_login, request, unlock, lock, request_access', tools.tools.map((t) => t.name).sort().join() === EXPECTED_TOOLS.join(), tools.tools.map((t) => t.name).join(','));
+  record('tools/list: list_entries, check_login, request, unlock, lock, request_access, finksafe_toolbox, finksafe_exec', tools.tools.map((t) => t.name).sort().join() === EXPECTED_TOOLS.join(), tools.tools.map((t) => t.name).join(','));
 
   const req = (c, entry, method, pathName, extra = {}) => tool(c, 'request', { entry, method, path: pathName, ...extra });
   const checkLogin = async (c, entry) => {
@@ -1795,6 +1799,322 @@ try {
     `${apiBrief(api)}, granted ${phoneGranted.map((entry) => entry.id).join(',')}`,
   );
 
+  // Befehle (docs/adr/0006): the agent names a command; the human confirms it exactly as it will run – once or
+  // remembered on the entry – and the broker runs it with the secret injected and returns scrubbed output.
+  // fs-e2e-tool (Tests/e2e/bin, on the broker's PATH) prints only length and SHA-256 of what it got; --leak prints the
+  // raw token on purpose. The iPhone is still paired here: command requests reach it like access requests.
+  const sha256 = (text) => crypto.createHash('sha256').update(text, 'utf8').digest('hex');
+  const toolOut = (result) =>
+    Object.fromEntries(
+      String(result?.stdout ?? '')
+        .split('\n')
+        .filter((line) => line.includes('='))
+        .map((line) => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]),
+    );
+  /** Whether the tool reported exactly `value` (length and SHA-256) for env, stdin or file. */
+  const sawSecret = (result, value, carrier = 'env') =>
+    toolOut(result)[`${carrier}_len`] === String(Buffer.byteLength(value)) && toolOut(result)[`${carrier}_sha`] === sha256(value);
+  const execRw = (args) => tool(client, 'finksafe_exec', { entry: E.bearerRw, ...args });
+  const execBrief = (result) => `${brief(result)}${result?.exit_code !== undefined ? ` exit ${result.exit_code}` : ''}${result?.redacted ? ` redacted ${result.redacted}` : ''}`;
+  const commandRequests = async () => ((await broker.send({ op: 'status' }))?.pending_requests ?? []).filter((pending) => pending.kind === 'command');
+  /** Waits for an open command request whose displayed argv contains `marker`. */
+  async function commandRequest(marker, timeoutMs = 10000) {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const found = (await commandRequests()).find((pending) => (pending.command?.argv_display ?? []).join(' ').includes(marker));
+      if (found || Date.now() > deadline) return found ?? null;
+      await sleep(100);
+    }
+  }
+  const remembered = async () => entryStatus(await broker.send({ op: 'status' }), 'bearerRw')?.commands ?? [];
+
+  const box = await tool(client, 'finksafe_toolbox');
+  const e2eTool = box.tools?.find((item) => item.id === 'fs-e2e-tool');
+  const missingTool = box.tools?.find((item) => item.id === 'fs-e2e-missing');
+  record(
+    'finksafe_toolbox: fs-e2e-tool installiert mit Pfad, passt zu beiden Bearer-Einträgen; fehlendes Werkzeug installed false mit Paket; mitgelieferte Profile',
+    box.status === 'ok' &&
+      e2eTool?.installed === true &&
+      e2eTool.path === path.join(TOOL_BIN, 'fs-e2e-tool') &&
+      [...(e2eTool.entries ?? [])].sort().join() === [E.bearerRo, E.bearerRw].sort().join() &&
+      e2eTool.examples?.[0]?.[0] === 'fs-e2e-tool' &&
+      missingTool?.installed === false &&
+      missingTool.entries?.length === 2 &&
+      missingTool.install?.brew === 'fs-e2e-fehlt' &&
+      box.tools.some((item) => item.id === 'psql'),
+    `${brief(box)}, ${box.tools?.length ?? 0} Werkzeuge`,
+  );
+  const refused = [
+    await execRw({ argv: ['fs-e2e-tool', '--label', '{{token}}'], wait_seconds: 0 }),
+    await execRw({ argv: ['fs-e2e-tool'], cwd: '/tmp/{{token}}', wait_seconds: 0 }),
+    await execRw({ argv: ['fs-e2e-tool'], env: { EXTRA: '{{gibt_es_nicht}}' }, wait_seconds: 0 }),
+    await execRw({ argv: ['{{url}}'], wait_seconds: 0 }),
+  ];
+  record(
+    'finksafe_exec: Geheimnis in argv oder cwd → secret_in_arguments, unbekanntes Feld → unknown_field, Vorlage als Programm → invalid_request; isError, keine Anfrage',
+    refused.map((result) => result.status).join() === 'secret_in_arguments,secret_in_arguments,unknown_field,invalid_request' &&
+      refused.every((result) => result.$isError) &&
+      (await commandRequests()).length === 0,
+    refused.map(brief).join(','),
+  );
+
+  // Once: the agent asks, the app confirms "Einmal ausführen", the agent's follow-up with request_id runs it.
+  const execReason = `Befehl-Grund-${crypto.randomBytes(6).toString('hex')}`;
+  const onceArgs = {
+    argv: ['fs-e2e-tool', '--stdin', '--file', '{{files.tok}}', '--label', 'einmal'],
+    stdin: '{{token}}',
+    files: { tok: '{{token}}' },
+    reason: `Token prüfen ${execReason}`,
+  };
+  const onceDisplay = 'fs-e2e-tool --stdin --file ‹Datei tok› --label einmal';
+  let apnsBefore = (await apnsPushes()).length;
+  reply = await execRw({ ...onceArgs, wait_seconds: 0 });
+  const c1 = reply.request_id;
+  record(
+    'Neuer Befehl: approval_required mit request_id, Restzeit ≤ 300 s, Risiko custom_injection (eigene stdin-/Datei-Vorlage)',
+    reply.status === 'approval_required' &&
+      typeof c1 === 'string' &&
+      reply.expires_in > 290 &&
+      reply.expires_in <= 300 &&
+      reply.risks?.some((risk) => risk.code === 'custom_injection' && risk.text.length > 0) === true,
+    `${brief(reply)}, Risiken ${reply.risks?.map((risk) => risk.code).join('+')}`,
+  );
+  const openCommand = (await commandRequests()).find((pending) => pending.id === c1);
+  const command = openCommand?.command;
+  record(
+    'Status: Befehlsanfrage kind command – Agent, Grund, Eintrag, argv_display mit ‹Datei tok›, env_keys, stdin, files, Werkzeug, Risiken',
+    openCommand?.agent?.name === 'E2E-Hauptagent' &&
+      openCommand.reason === onceArgs.reason &&
+      command?.entry === E.bearerRw &&
+      command.entry_name === 'Bearer E2E RW' &&
+      command.argv_display?.join(' ') === onceDisplay &&
+      command.env_keys?.join() === 'FS_E2E_TOKEN,FS_E2E_URL' &&
+      command.stdin === true &&
+      command.files?.join() === 'tok' &&
+      command.tool === 'E2E-Prüfwerkzeug (fs-e2e-tool)' &&
+      command.risks?.some((risk) => risk.code === 'custom_injection') === true &&
+      command.persists === null,
+    JSON.stringify(openCommand ?? null).slice(0, 400),
+  );
+  const commandPush = (await apnsPushes(apnsBefore + 1)).slice(apnsBefore).find((item) => item.body?.request_id === c1);
+  record(
+    'APNs: Push für die Befehlsanfrage ans iPhone, Kategorie COMMAND_REQUEST, ohne Eintrag, Befehl und Grund',
+    commandPush?.token === iphoneToken &&
+      commandPush.status === 200 &&
+      canonical(commandPush.body) ===
+        canonical({
+          aps: {
+            alert: { title: 'Finksafe: Befehl angefragt', body: 'E2E-Hauptagent möchte einen Befehl ausführen.' },
+            sound: 'default',
+            category: 'COMMAND_REQUEST',
+            'interruption-level': 'time-sensitive',
+            'thread-id': 'finksafe-requests',
+          },
+          request_id: c1,
+        }),
+    JSON.stringify(commandPush?.body ?? null).slice(0, 300),
+  );
+  api = await phoneCall(iphone, 'status');
+  const phoneCommand = api.json?.pending?.find((pending) => pending.id === c1);
+  record(
+    'status vom iPhone: Befehlsanfrage mit kind command und demselben Befehl wie in der App',
+    phoneCommand?.kind === 'command' && command !== undefined && canonical(phoneCommand.command) === canonical(command),
+    `${apiBrief(api)}, ${JSON.stringify(phoneCommand?.command ?? null).slice(0, 200)}`,
+  );
+  view = await approval('GET', `/r/${c1}`);
+  record(
+    'GET /r/<id> einer Befehlsanfrage: Befehlsseite mit argv, Eintrag, Grund, Ziel des Geheimnisses, Risiko, „Einmal ausführen“ und „Ausführen und merken“',
+    view.status === 200 &&
+      view.type.startsWith('text/html') &&
+      view.text.includes('data-page="command"') &&
+      ['fs-e2e-tool', '--stdin', '‹Datei tok›', '--label', 'Bearer E2E RW', execReason, 'Umgebungsvariable FS_E2E_TOKEN', 'Standardeingabe', 'Einmal ausführen', 'Ausführen und merken', 'Ablehnen'].every(
+        (text) => view.text.includes(text),
+      ) &&
+      (command?.risks ?? []).every((risk) => view.text.includes(risk.text)) &&
+      !view.text.includes(S.bearerRw),
+    `HTTP ${view.status}`,
+  );
+  status = await broker.send({ op: 'command_approve', request: c1, remember: false });
+  record(
+    'App: command_approve (einmal) erledigt die Anfrage, merkt nichts',
+    status?.ok === true && !status.pending_requests?.some((pending) => pending.id === c1) && (entryStatus(status, 'bearerRw')?.commands ?? []).length === 0,
+    outcome(status),
+  );
+  reply = await execRw({ ...onceArgs, request_id: c1, wait_seconds: 0 });
+  const tempFile = toolOut(reply).file_path;
+  record(
+    'Folgeaufruf mit request_id: läuft ohne Freigabe des Eintrags, exit 0; Kind bekam das Token über env, stdin und Datei (0600); Ausgabe ohne Token',
+    reply.status === 'ok' &&
+      reply.exit_code === 0 &&
+      reply.timed_out === false &&
+      !reply.$isError &&
+      sawSecret(reply, S.bearerRw) &&
+      sawSecret(reply, S.bearerRw, 'stdin') &&
+      sawSecret(reply, S.bearerRw, 'file') &&
+      toolOut(reply).file_mode === '600' &&
+      toolOut(reply).url === `http://127.0.0.1:${PORTS.bearer}` &&
+      !reply.$text.includes(S.bearerRw),
+    execBrief(reply),
+  );
+  record(
+    'Temporäre Datei und ihr privater Ordner sind nach dem Lauf gelöscht',
+    typeof tempFile === 'string' && tempFile.startsWith('/') && !fs.existsSync(tempFile) && !fs.existsSync(path.dirname(tempFile)),
+    tempFile ? '' : 'kein Pfad in der Ausgabe',
+  );
+  reply = await execRw({ ...onceArgs, request_id: c1, wait_seconds: 0 });
+  record('Dieselbe request_id noch einmal: already_used (isError), läuft nicht zweimal', reply.status === 'already_used' && reply.$isError, brief(reply));
+
+  // Remembered: "Ausführen und merken" on the iPhone while the agent waits; afterwards only while the entry is granted.
+  const rememberArgs = { argv: ['fs-e2e-tool', '--label', 'gemerkt'], reason: 'Wiederkehrende Prüfung' };
+  const rememberCall = execRw({ ...rememberArgs, wait_seconds: 30 });
+  const c2 = (await commandRequest('--label gemerkt'))?.id;
+  api = await phoneCall(iphone, 'approve', { request: c2, remember: true });
+  reply = await rememberCall;
+  let commands = await remembered();
+  const fingerprint = commands[0]?.id;
+  record(
+    '„Ausführen und merken“ vom iPhone (Freigabeschlüssel), während der Agent wartet: läuft sofort; Befehl am Eintrag gemerkt (id, argv_display, Werkzeug, 0 Läufe)',
+    api.json?.status === 'approved' &&
+      reply.status === 'ok' &&
+      reply.exit_code === 0 &&
+      sawSecret(reply, S.bearerRw) &&
+      commands.length === 1 &&
+      /^[0-9a-f]{64}$/.test(fingerprint ?? '') &&
+      commands[0].argv_display?.join(' ') === 'fs-e2e-tool --label gemerkt' &&
+      commands[0].tool === 'fs-e2e-tool' &&
+      commands[0].uses === 0 &&
+      !Number.isNaN(Date.parse(commands[0].created)),
+    `${apiBrief(api)}, ${execBrief(reply)}, ${commands.length} gemerkt`,
+  );
+  reply = await execRw({ ...rememberArgs, wait_seconds: 0 });
+  record(
+    'Gemerkter Befehl ohne Freigabe des Eintrags: locked mit Hinweis, keine neue Anfrage',
+    reply.status === 'locked' && typeof reply.hint === 'string' && reply.hint.length > 0 && (await commandRequests()).length === 0,
+    brief(reply),
+  );
+  await broker.send({ op: 'grant', entries: [E.bearerRw], seconds: 600 });
+  const rememberedRuns = [await execRw({ ...rememberArgs, wait_seconds: 0 }), await execRw({ ...rememberArgs, wait_seconds: 0 })];
+  commands = await remembered();
+  record(
+    'Mit Freigabe: gemerkter Befehl läuft ohne Rückfrage (zweimal); uses zählt 2, last_used gesetzt',
+    rememberedRuns.every((result) => result.status === 'ok' && result.exit_code === 0 && sawSecret(result, S.bearerRw)) &&
+      (await commandRequests()).length === 0 &&
+      commands[0]?.uses === 2 &&
+      !Number.isNaN(Date.parse(commands[0]?.last_used)),
+    `${rememberedRuns.map(execBrief).join(', ')}; uses ${commands[0]?.uses}`,
+  );
+
+  // The tool prints the token: the broker scrubs stdout and stderr (raw and encoded); a non-zero exit is an error.
+  const leakCall = execRw({ argv: ['fs-e2e-tool', '--leak', '--exit', '3'], wait_seconds: 30 });
+  status = await broker.send({ op: 'command_approve', request: (await commandRequest('--leak'))?.id });
+  reply = await leakCall;
+  const leakText = JSON.stringify(reply);
+  const tokenForms = [S.bearerRw, Buffer.from(S.bearerRw).toString('base64'), Buffer.from(S.bearerRw).toString('base64url'), encodeURIComponent(S.bearerRw)];
+  record(
+    '--leak: Token roh und base64 in stdout und stderr geschwärzt (redacted ≥ 3), exit 3 als isError',
+    status?.ok === true &&
+      reply.status === 'ok' &&
+      reply.exit_code === 3 &&
+      reply.$isError &&
+      reply.redacted >= 3 &&
+      reply.stdout?.includes('leak=') &&
+      reply.stderr?.includes('leak_err=') &&
+      tokenForms.every((form) => !leakText.includes(form)),
+    execBrief(reply),
+  );
+
+  // timeout_seconds: a sleeping child is stopped (SIGTERM to its process group), no process stays behind.
+  const sleepCall = execRw({ argv: ['fs-e2e-tool', '--sleep', '37'], timeout_seconds: 1, wait_seconds: 30 });
+  const sleepRequest = await commandRequest('--sleep 37');
+  const sleepApprovedAt = Date.now();
+  await broker.send({ op: 'command_approve', request: sleepRequest?.id });
+  reply = await sleepCall;
+  const sleptMs = Date.now() - sleepApprovedAt;
+  const leftOver = spawnSync('pgrep', ['-f', 'fs-e2e-tool --sleep 37']).status === 0 || spawnSync('pgrep', ['-x', '-f', 'sleep 37']).status === 0;
+  record(
+    'timeout_seconds 1: schlafendes Kind beendet – timed_out, exit_code null, nach < 6 s, kein Prozess übrig',
+    reply.status === 'ok' && reply.timed_out === true && reply.exit_code === null && sleptMs < 6000 && !leftOver,
+    `${execBrief(reply)} nach ${sleptMs} ms${leftOver ? ', Prozess läuft noch' : ''}`,
+  );
+
+  // Denial on the command page while the agent waits.
+  const deniedArgs = { argv: ['fs-e2e-tool', '--label', 'abgelehnt'] };
+  const denyCall = execRw({ ...deniedArgs, wait_seconds: 30 });
+  const c5 = (await commandRequest('--label abgelehnt'))?.id;
+  reply = (await approval('POST', `/r/${c5}/deny`, { json: {} })).json;
+  const deniedExec = await denyCall;
+  const deniedAgain = await execRw({ ...deniedArgs, request_id: c5, wait_seconds: 0 });
+  record(
+    'Ablehnen auf der Befehlsseite: wartender Aufruf denied (isError), request_id danach weiter denied, nichts gemerkt',
+    reply?.status === 'denied' && deniedExec.status === 'denied' && deniedExec.$isError && deniedAgain.status === 'denied' && (await remembered()).length === 1,
+    `${outcome(reply)}, ${brief(deniedExec)}, ${brief(deniedAgain)}`,
+  );
+
+  // Expiry: an open command request lives a fixed 300 s (not shortened for tests); the grant a remembered command
+  // needs does expire quickly.
+  await broker.send({ op: 'lock' });
+  await broker.send({ op: 'grant', entries: [E.bearerRw], seconds: 2 });
+  const grantedAt2 = Date.now();
+  const beforeExpiry = await execRw({ ...rememberArgs, wait_seconds: 0 });
+  await sleep(Math.max(0, 2300 - (Date.now() - grantedAt2)));
+  reply = await execRw({ ...rememberArgs, wait_seconds: 0 });
+  record(
+    'Gemerkter Befehl: läuft während einer kurzen Freigabe, nach deren Ablauf expired mit Hinweis',
+    beforeExpiry.status === 'ok' && reply.status === 'expired' && typeof reply.hint === 'string',
+    `${execBrief(beforeExpiry)}, ${brief(reply)}`,
+  );
+  console.log('SKIP  Ablauf einer offenen Befehlsanfrage (Lebensdauer fest 300 s; Ablauf über die Freigabe des gemerkten Befehls geprüft)');
+
+  // finksafe-cli run as an agent with FINKSAFE_AGENT_KEY: unlocks the entry with the key, then runs.
+  reply = await broker.send({ op: 'create_agent_key', name: 'E2E-Befehle', entries: [E.bearerRw] });
+  execAgentKey = typeof reply?.key === 'string' ? reply.key : null;
+  const execKeyId = reply?.key_id;
+  const keyEnv = { FINKSAFE_AGENT_KEY: execAgentKey ?? '' };
+  term = await cli(['run', '--entry', E.bearerRw, '--', ...rememberArgs.argv], '', keyEnv);
+  record(
+    'finksafe-cli run mit FINKSAFE_AGENT_KEY: Schlüssel gibt den Eintrag frei, gemerkter Befehl läuft ohne Rückfrage, Exit 0, Ausgabe ohne Token',
+    term.code === 0 && sawSecret({ stdout: term.stdout }, S.bearerRw) && !`${term.stdout}${term.stderr}`.includes(S.bearerRw),
+    cliBrief(term),
+  );
+  term = await cli(['run', '--entry', E.bearerRw, '--wait', '0', '--reason', 'CLI-Prüfung', '--', 'fs-e2e-tool', '--label', 'cli'], '', keyEnv);
+  const c6 = term.stdout.trim().split('\n')[0];
+  record(
+    'finksafe-cli run, neuer Befehl: Exit 75, request_id auf stdout, Hinweis auf Bestätigung auf stderr',
+    term.code === 75 && /^[A-Za-z0-9_-]{16,}$/.test(c6) && term.stderr.includes('Bestätigung'),
+    cliBrief(term),
+  );
+  status = await broker.send({ op: 'command_approve', request: c6 });
+  term = await cli(['run', '--request', c6, '--wait', '0'], '', keyEnv);
+  record(
+    'finksafe-cli run --request nach command_approve: läuft, Exit 0, Kind sah das Token',
+    status?.ok === true && term.code === 0 && sawSecret({ stdout: term.stdout }, S.bearerRw) && toolOut({ stdout: term.stdout }).label === 'cli',
+    cliBrief(term),
+  );
+  term = await cli(['commands', E.bearerRw]);
+  record(
+    'finksafe-cli commands <eintrag>: gemerkter Befehl mit id, Befehlszeile und Läufen, ohne Passwort',
+    term.code === 0 && term.stdout.includes(fingerprint ?? '–') && term.stdout.includes('fs-e2e-tool --label gemerkt') && /4× benutzt/.test(term.stdout),
+    cliBrief(term),
+  );
+
+  // command_forget: the next run asks again.
+  const forgetUnknown = await broker.send({ op: 'command_forget', entry: E.bearerRw, command: 'f'.repeat(64) });
+  status = await broker.send({ op: 'command_forget', entry: E.bearerRw, command: fingerprint });
+  reply = await execRw({ ...rememberArgs, wait_seconds: 0 });
+  record(
+    'command_forget: unbekannter Befehl → unknown_command; gemerkter Befehl entfernt, nächster Lauf trotz Freigabe wieder approval_required',
+    forgetUnknown?.error === 'unknown_command' &&
+      status?.ok === true &&
+      (entryStatus(status, 'bearerRw')?.commands ?? []).length === 0 &&
+      reply.status === 'approval_required',
+    `${outcome(forgetUnknown)}, ${outcome(status)}, ${brief(reply)}`,
+  );
+  status = await broker.send({ op: 'deny_request', id: reply.request_id });
+  await broker.send({ op: 'revoke_agent_key', id: execKeyId });
+  await broker.send({ op: 'lock' });
+  record('Befehlsprüfung beendet: keine offenen Anfragen', status?.ok === true && status.pending_requests?.length === 0, outcome(status));
+  await sleep(500); // command pushes to the iPhone are sent in the background; the APNs checks below count from here
+
   // Push token changes; a token Apple reports gone is dropped.
   const iphoneToken2 = crypto.randomBytes(32).toString('hex');
   api = await phoneCall(iphone, 'update_token', { apns_token: iphoneToken2, apns_environment: 'production' });
@@ -1991,6 +2311,35 @@ try {
       relayed = JSON.parse(relayAdmin.stdout.trim());
     } catch {}
     record('Gateway leitet remote_admin nicht weiter (verworfen)', relayed === '', relayAdmin.stdout.trim().slice(0, 120) || relayAdmin.stderr.slice(-200));
+    // Befehle through the gateway: finksafe_toolbox and finksafe_exec are relayed; the human confirms once.
+    const containerExecCall = compose([
+      'run', '--rm', '-T', '-w', '/opt/finksafe', '-e', `FINKSAFE_EXEC_ENTRY=${E.bearerRo}`, '-e', 'FINKSAFE_AGENT_NAME=E2E-Container',
+      '--entrypoint', 'node', 'agent', '--input-type=module', '-e', fs.readFileSync(path.join(ROOT, 'Tests/e2e/container-exec.mjs'), 'utf8'),
+    ]);
+    const containerCommand = await commandRequest('--label container', 120000);
+    status = containerCommand ? await broker.send({ op: 'command_approve', request: containerCommand.id }) : null;
+    const execRun = await containerExecCall;
+    agentVisible.push(execRun.stdout, execRun.stderr);
+    let execReport = {};
+    try {
+      execReport = JSON.parse(execRun.stdout.trim().split('\n').at(-1));
+    } catch {}
+    const containerTool = execReport.toolbox?.tools?.find((item) => item.id === 'fs-e2e-tool');
+    record(
+      'Container: finksafe_toolbox über Gateway – fs-e2e-tool installiert (auf dem Mac), passt zu Bearer RO',
+      execReport.toolbox?.status === 'ok' && containerTool?.installed === true && containerTool.entries?.includes(E.bearerRo) === true,
+      execRun.status === 0 ? brief(execReport.toolbox) : execRun.stderr.slice(-300),
+    );
+    record(
+      'Container: finksafe_exec über Gateway – Anfrage vom Agenten E2E-Container, nach command_approve ausgeführt, Kind sah das Token, Ausgabe ohne Token',
+      containerCommand?.agent?.name === 'E2E-Container' &&
+        status?.ok === true &&
+        execReport.exec?.status === 'ok' &&
+        execReport.exec.exit_code === 0 &&
+        sawSecret(execReport.exec, S.bearerRo) &&
+        !execRun.stdout.includes(S.bearerRo),
+      `${containerCommand ? 'Anfrage da' : 'keine Anfrage'}, ${execBrief(execReport.exec)}`,
+    );
     console.log(`INFO  Egress-Proxy zu api.anthropic.com: ${report.proxyAnthropicApi}`);
     if (withClaude) {
       const session = await claudeSession();
@@ -2048,17 +2397,17 @@ try {
   }
 
   // Audit log: every agent call and app action, newest first, HMAC-chained (contract "Audit log").
-  const AGENT_ACTIONS = new Set(['list_entries', 'check_login', 'request', 'unlock', 'lock', 'request_access', 'remote_admin']);
+  const AGENT_ACTIONS = new Set(['list_entries', 'check_login', 'request', 'unlock', 'lock', 'request_access', 'remote_admin', 'exec', 'toolbox']);
   const APP_ACTIONS = new Set([
     'grant', 'lock', 'save_entry', 'delete_entry', 'check_entry', 'totp_code', 'copy_secret', 'passkey_create', 'passkey_delete', 'create_agent_key', 'revoke_agent_key', 'reload_vault',
     'approve_request', 'deny_request', 'request_expired',
     'remote_save', 'remote_disable', 'remote_enroll', 'remote_credential_delete', 'remote_credential_rename', 'remote_test_push',
-    'remote_pair', 'remote_apns_save', 'remote_apns_clear', 'remote_device_delete', 'remote_device_rename',
+    'remote_pair', 'remote_apns_save', 'remote_apns_clear', 'remote_device_delete', 'remote_device_rename', 'command_remember', 'command_forget',
   ]);
   // Decisions and enrollment on the approval page: actor app, name "Fernfreigabe …" (passkey, page, setup).
   const PAGE_ACTIONS = new Set(['approve_request', 'deny_request', 'remote_enroll']);
   // A paired iPhone: actor app, name "iPhone „<name>“"; the pairing itself as "iPhone-Kopplung".
-  const DEVICE_ACTIONS = new Set(['approve_request', 'deny_request', 'lock', 'grant', 'remote_device_delete']);
+  const DEVICE_ACTIONS = new Set(['approve_request', 'deny_request', 'lock', 'grant', 'remote_device_delete', 'command_remember']);
   const auditLog = (params = {}) => broker.send({ op: 'audit_log', limit: 500, ...params });
   const audit = await auditLog();
   const records = Array.isArray(audit?.records) ? audit.records : [];
@@ -2274,7 +2623,33 @@ try {
         sandbox.some((r) => r.actor.name === 'E2E-Container' && r.action === 'request_access' && r.result === 'pending' && r.detail === 'Formular E2E · 5 min'),
       actorSample(sandbox),
     );
+    record(
+      'Audit: exec über das Gateway mit via sandbox, Agent E2E-Container, Ergebnis exit 0',
+      sandbox.some((r) => r.actor.name === 'E2E-Container' && r.action === 'exec' && r.result === 'exit 0' && r.detail?.startsWith('fs-e2e-tool --label container')),
+    );
   }
+  // Befehle: every agent call, the decisions and remembered/forgotten commands; argv for humans, never a secret.
+  const execRecords = records.filter((r) => r.action === 'exec');
+  const missingExec = [
+    ['toolbox', records.some((r) => r.action === 'toolbox' && r.actor?.name === 'E2E-Hauptagent' && r.result === 'ok')],
+    ['secret_in_arguments', execRecords.some((r) => r.entry?.id === E.bearerRw && r.result === 'secret_in_arguments')],
+    ['pending mit argv', execRecords.some((r) => r.result === 'pending' && r.detail === onceDisplay)],
+    ['einmal: exit 0', execRecords.some((r) => r.result === 'exit 0' && r.entry?.id === E.bearerRw && r.detail === `${onceDisplay} · einmalig bestätigt`)],
+    ['gemerkt: exit 0', execRecords.some((r) => r.result === 'exit 0' && r.detail === 'fs-e2e-tool --label gemerkt · gemerkt')],
+    ['geschwärzt, exit 3', execRecords.some((r) => r.result === 'exit 3' && /^fs-e2e-tool --leak --exit 3 · \d+ geschwärzt · einmalig bestätigt$/.test(r.detail ?? ''))],
+    ['timeout', execRecords.some((r) => r.result === 'timeout' && r.detail?.startsWith('fs-e2e-tool --sleep 37'))],
+    ['locked und expired', execRecords.some((r) => r.result === 'locked') && execRecords.some((r) => r.result === 'expired')],
+    ['finksafe-cli mit Schlüssel', execRecords.some((r) => r.actor?.name === 'E2E-Befehle' && r.actor.verified === true && clientOf(r) === 'finksafe-cli' && r.result === 'exit 0')],
+    ['App: command_approve als approve_request', records.some((r) => r.actor?.name === 'Finksafe-App' && r.action === 'approve_request' && r.result === 'approved' && r.detail?.includes('Befehl „fs-e2e-tool --stdin'))],
+    ['iPhone: command_remember', records.some((r) => r.actor?.name === 'iPhone „E2E-iPhone“' && r.action === 'command_remember' && r.entry?.id === E.bearerRw)],
+    ['Seite: deny_request', records.some((r) => r.action === 'deny_request' && /^Fernfreigabe/.test(r.actor?.name ?? '') && r.detail?.includes('fs-e2e-tool --label abgelehnt'))],
+    ['App: command_forget', records.some((r) => r.actor?.name === 'Finksafe-App' && r.action === 'command_forget' && r.detail === 'fs-e2e-tool --label gemerkt' && r.result === 'ok')],
+  ].filter(([, ok]) => !ok);
+  record(
+    'Audit: Befehle – toolbox, exec mit argv für Menschen und Ergebnis (pending, exit N, timeout, locked, expired, secret_in_arguments), Entscheidungen, command_remember/forget',
+    missingExec.length === 0 && !JSON.stringify(execRecords).includes(S.bearerRw),
+    missingExec.map(([label]) => `fehlt: ${label}`).join('; '),
+  );
   const adminRecords = records.filter((r) => r.action === 'remote_admin');
   const byCli = (r) =>
     r.actor?.kind === 'agent' &&
@@ -2283,10 +2658,10 @@ try {
     r.actor.verified === false &&
     r.actor.process === 'finksafe-cli' &&
     r.actor.via === 'local' &&
-    r.entry === null;
+    (r.entry === null || (r.detail === 'command_list' && r.entry?.id === E.bearerRw));
   const missingAdmin = [
     ['status', 'ok'], ['setup', 'ok'], ['enroll', 'ok'], ['test_push', 'ok'], ['delete_passkey', 'ok'], ['test_push', 'denied'], ['disable', 'blocked'], ['disable', 'ok'],
-    ['apns', 'invalid_apns_key'], ['apns', 'ok'], ['pair', 'ok'], ['delete_device', 'ok'], ['delete_device', 'unknown_device'],
+    ['apns', 'invalid_apns_key'], ['apns', 'ok'], ['pair', 'ok'], ['delete_device', 'ok'], ['delete_device', 'unknown_device'], ['command_list', 'ok'],
   ].filter(([detail, result]) => !adminRecords.some((r) => r.detail === detail && r.result === result));
   const auditRaw = fs.existsSync(auditFile) ? fs.readFileSync(auditFile, 'utf8') : '';
   record(
@@ -2333,7 +2708,7 @@ try {
     ...phonePrivateKeys.map((value, index) => [`iPhone-Schlüssel (privat) ${index + 1}`, value]),
     ...mocks.issuedSecrets().map((value, index) => [`Sitzungswert ${index + 1}`, value]),
   ];
-  const withKey = agentKey ? [...named, ['Agentenschlüssel', agentKey]] : named;
+  const withKey = [...named, ...(agentKey ? [['Agentenschlüssel', agentKey]] : []), ...(execAgentKey ? [['Agentenschlüssel (Befehle)', execAgentKey]] : [])];
   // Agent keys live in the MCP servers' environment on purpose, and the e2e admin password on the broker's command
   // line, so ps -E is scanned without them.
   const keyless = named.filter(([label]) => label !== 'falscher Agentenschlüssel' && label !== 'adminPassword');
@@ -2355,7 +2730,14 @@ try {
     [
       'finksafe-cli-Ausgaben',
       cliOutput.join('\n'),
-      [['adminPassword', S.adminPassword], ['adminWrong', S.adminWrong], ['cliNtfyToken', S.cliNtfyToken], ...apnsKeyParts.map((value, index) => [`APNs-Schlüssel (.p8) Teil ${index + 1}`, value])],
+      [
+        ['adminPassword', S.adminPassword],
+        ['adminWrong', S.adminWrong],
+        ['cliNtfyToken', S.cliNtfyToken],
+        ['bearerRw (finksafe-cli run)', S.bearerRw],
+        ...(execAgentKey ? [['Agentenschlüssel (Befehle)', execAgentKey]] : []),
+        ...apnsKeyParts.map((value, index) => [`APNs-Schlüssel (.p8) Teil ${index + 1}`, value]),
+      ],
       true,
     ],
     [

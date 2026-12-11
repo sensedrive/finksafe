@@ -58,6 +58,8 @@ struct Plugin: Identifiable, Hashable {
     let description: String
     let hasCheck: Bool
     let passkeyRegistration: Bool
+    /// False for plugins without HTTP routes (`base` null): no login check, used only for commands.
+    let http: Bool
     let fields: [PluginField]
 
     init?(_ dict: [String: Any]) {
@@ -67,6 +69,14 @@ struct Plugin: Identifiable, Hashable {
         description = dict["description"] as? String ?? ""
         hasCheck = dict["has_check"] as? Bool ?? false
         passkeyRegistration = dict["passkey_registration"] as? Bool ?? false
+        if let http = dict["http"] as? Bool {
+            self.http = http
+        } else if let base = dict["base"] {
+            self.http = !((base as? String)?.isEmpty ?? true)
+        } else {
+            // Older broker without `base` in the plugin info: every plugin had HTTP.
+            http = true
+        }
         fields = (dict["fields"] as? [[String: Any]] ?? []).compactMap(PluginField.init)
     }
 
@@ -87,6 +97,8 @@ struct PluginField: Identifiable, Hashable {
     let defaultValue: String?
     let example: String?
     let help: String?
+    /// Multi-line value such as a private key or a kubeconfig.
+    let multiline: Bool
 
     var id: String { key }
 
@@ -99,6 +111,7 @@ struct PluginField: Identifiable, Hashable {
         defaultValue = dict["default"] as? String
         example = dict["example"] as? String
         help = dict["help"] as? String
+        multiline = dict["multiline"] as? Bool ?? false
     }
 }
 
@@ -115,6 +128,8 @@ struct Entry: Identifiable, Hashable {
     let secrets: [String: Bool]
     /// Every passkey field of the plugin; nil value = no passkey.
     let passkeys: [String: Passkey?]
+    /// Commands remembered for this entry (`command_approve` with `remember`).
+    let commands: [RememberedCommand]
     var granted: Bool
 
     init?(_ dict: [String: Any]) {
@@ -128,6 +143,7 @@ struct Entry: Identifiable, Hashable {
             guard let info = value as? [String: Any] else { return nil }
             return Passkey(created: (info["created"] as? String).flatMap(parseDate), rpID: info["rp_id"] as? String)
         }
+        commands = (dict["commands"] as? [[String: Any]] ?? []).compactMap(RememberedCommand.init)
         granted = dict["granted"] as? Bool ?? false
     }
 
@@ -145,6 +161,31 @@ struct Entry: Identifiable, Hashable {
         }
         return nil
     }
+}
+
+/// `entries[].commands[]` of the status: a remembered command as shown to humans (no secret values).
+struct RememberedCommand: Identifiable, Hashable {
+    /// Fingerprint of the command spec.
+    let id: String
+    let argvDisplay: [String]
+    let tool: String?
+    let cwd: String?
+    let created: Date?
+    let lastUsed: Date?
+    let uses: Int
+
+    init?(_ dict: [String: Any]) {
+        guard let id = dict["id"] as? String else { return nil }
+        self.id = id
+        argvDisplay = dict["argv_display"] as? [String] ?? []
+        tool = (dict["tool"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        cwd = (dict["cwd"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        created = (dict["created"] as? String).flatMap(parseDate)
+        lastUsed = (dict["last_used"] as? String).flatMap(parseDate)
+        uses = intValue(dict["uses"]) ?? 0
+    }
+
+    var commandLine: String { displayCommandLine(argvDisplay) }
 }
 
 struct Grant: Identifiable, Hashable {
@@ -297,6 +338,8 @@ struct PendingRequest: Identifiable, Hashable {
     let minutes: Int
     let reason: String
     let expiresIn: Int
+    /// Set for `kind: "command"`; nil for access requests.
+    let command: CommandRequest?
 
     init?(_ dict: [String: Any]) {
         guard let id = dict["id"] as? String else { return nil }
@@ -310,7 +353,101 @@ struct PendingRequest: Identifiable, Hashable {
         minutes = intValue(dict["minutes"]) ?? 60
         reason = dict["reason"] as? String ?? ""
         expiresIn = intValue(dict["expires_in"]) ?? 0
+        if dict["kind"] as? String == "command" {
+            // A command request without its command object cannot be shown exactly as it will run: skip it.
+            guard let info = dict["command"] as? [String: Any] else { return nil }
+            command = CommandRequest(info, fallbackEntry: entries.first ?? "", fallbackName: entryNames.first)
+        } else {
+            command = nil
+        }
     }
+}
+
+/// `pending_requests[].command`: what will run and where the secret goes; templates only, no secret values.
+struct CommandRequest: Hashable {
+    struct Risk: Hashable {
+        let code: String
+        let text: String
+
+        /// Code execution, readers, network and agent-chosen injection can leak the secret; the rest needs a look.
+        var severe: Bool { ["shell", "reader", "network", "custom_injection"].contains(code) }
+    }
+
+    let entry: String
+    let entryName: String
+    let argvDisplay: [String]
+    let envKeys: [String]
+    let stdin: Bool
+    let files: [String]
+    let cwd: String?
+    let tool: String?
+    let risks: [Risk]
+    let persists: String?
+
+    init(_ dict: [String: Any], fallbackEntry: String, fallbackName: String?) {
+        entry = dict["entry"] as? String ?? fallbackEntry
+        entryName = dict["entry_name"] as? String ?? fallbackName ?? entry
+        argvDisplay = dict["argv_display"] as? [String] ?? []
+        envKeys = (dict["env_keys"] as? [String] ?? []).sorted()
+        stdin = dict["stdin"] as? Bool ?? false
+        files = dict["files"] as? [String] ?? []
+        cwd = (dict["cwd"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        tool = (dict["tool"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        risks = (dict["risks"] as? [[String: Any]] ?? []).compactMap { risk in
+            guard let code = risk["code"] as? String else { return nil }
+            return Risk(code: code, text: risk["text"] as? String ?? code)
+        }
+        persists = (dict["persists"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    var commandLine: String { displayCommandLine(argvDisplay) }
+    /// Program name for short texts (Touch ID reason, banner).
+    var program: String { tool ?? argvDisplay.first.map { ($0 as NSString).lastPathComponent } ?? "Befehl" }
+}
+
+/// One line for humans: arguments with spaces or quotes are quoted, like a shell would need them.
+/// Placeholders such as `‹Datei key›` stay as they are.
+func displayCommandLine(_ argv: [String]) -> String {
+    argv.map { arg in
+        let bare = arg.replacingOccurrences(of: "‹[^›]*›", with: "x", options: .regularExpression)
+        if !bare.isEmpty, bare.allSatisfy({ $0.isLetter || $0.isNumber || "-_./=:,@%+{}".contains($0) }) { return arg }
+        if !arg.contains("'") { return "'\(arg)'" }
+        if !arg.contains(where: { "\"$`\\!".contains($0) }) { return "\"\(arg)\"" }
+        return "'" + arg.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+    .joined(separator: " ")
+}
+
+/// `tools[]` of the `toolbox` reply.
+struct ToolInfo: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let binaries: [String]
+    let installed: Bool
+    let path: String?
+    /// Ids of the entries this tool fits.
+    let entries: [String]
+    let examples: [[String]]
+    let help: String?
+    let persists: String?
+    /// Package per package manager (`brew`, `apt`).
+    let install: [String: String]
+
+    init?(_ dict: [String: Any]) {
+        guard let id = dict["id"] as? String else { return nil }
+        self.id = id
+        name = dict["name"] as? String ?? id
+        binaries = dict["binaries"] as? [String] ?? []
+        installed = dict["installed"] as? Bool ?? false
+        path = (dict["path"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        entries = dict["entries"] as? [String] ?? []
+        examples = dict["examples"] as? [[String]] ?? []
+        help = (dict["help"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        persists = (dict["persists"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        install = (dict["install"] as? [String: Any] ?? [:]).compactMapValues { $0 as? String }
+    }
+
+    var brewCommand: String? { install["brew"].map { "brew install \($0)" } }
 }
 
 /// `sync` object of the status. Holds no key material, only ids, names and fingerprints.
@@ -475,8 +612,10 @@ func brokerMessage(_ code: String) -> String {
     case "not_configured": return "Nicht eingerichtet – Zugangsdaten fehlen."
     case "unavailable": return "Seite nicht erreichbar oder unerwartete Antwort."
     case "invalid_credentials": return "Zugangsdaten falsch."
-    case "locked": return "Gesperrt."
     case "expired": return "Freigabe abgelaufen."
+    case "not_granted": return "Eintrag nicht freigegeben."
+    case "unknown_command": return "Befehl nicht gefunden – er ist schon vergessen."
+    case "not_command": return "Das ist keine Befehlsanfrage."
     default: return "Fehler (\(code))."
     }
 }

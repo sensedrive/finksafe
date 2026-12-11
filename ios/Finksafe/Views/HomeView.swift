@@ -186,11 +186,12 @@ struct HomeView: View {
     }
 
     #if DEBUG
-    /// `-demoScreen request|grant|settings` for screenshots.
+    /// `-demoScreen request|command|grant|settings` for screenshots.
     private func openDemoScreen() {
         guard model.isDemo, let screen = UserDefaults.standard.string(forKey: "demoScreen") else { return }
         switch screen {
         case "request": model.focus = AppModel.RequestFocus(id: "r1", approve: false)
+        case "command": model.focus = AppModel.RequestFocus(id: "r2", approve: false)
         case "grant": grantDraft = GrantDraft(selection: ["e2", "e4"])
         case "settings": showSettings = true
         default: break

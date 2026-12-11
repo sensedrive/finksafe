@@ -50,7 +50,7 @@ func minutes(_ request: ApprovalDesk.Request) -> Int { Int((request.seconds / 60
 func agentName(_ request: ApprovalDesk.Request) -> String { request.agent["name"]?.text ?? "Agent" }
 
 func requestSummary(_ request: ApprovalDesk.Request) -> String {
-    "\(entryNames(request.entries).joined(separator: ", ")) · \(minutes(request)) min"
+    request.isCommand ? commandSummary(request) : "\(entryNames(request.entries).joined(separator: ", ")) · \(minutes(request)) min"
 }
 
 // MARK: request channel
@@ -140,9 +140,12 @@ struct ApprovalError: Error {
     let code: String
 }
 
-/// `seconds` overrides the duration the agent asked for (finksafe-cli approve --minutes).
-func approveRequest(_ id: String, by approver: Approver, seconds: Double? = nil, started: Date = Date()) -> Result<ApprovalDesk.Request, ApprovalError> {
+/// `seconds` overrides the duration the agent asked for (finksafe-cli approve --minutes). `remember` keeps an approved
+/// command on its entry (command requests only).
+func approveRequest(_ id: String, by approver: Approver, seconds: Double? = nil, remember: Bool = false,
+                    started: Date = Date()) -> Result<ApprovalDesk.Request, ApprovalError> {
     guard let pending = desk.request(id), pending.state == .pending else { return .failure(ApprovalError(code: "not_pending")) }
+    if pending.isCommand { return approveCommand(pending, by: approver, remember: remember, started: started) }
     let known = Set(vault.snapshot().entries.map(\.id))
     let scope = Set(pending.entries).intersection(known)
     guard !scope.isEmpty else {
@@ -173,6 +176,7 @@ func denyRequest(_ id: String, by approver: Approver, started: Date = Date()) ->
 
 func expireRequests() {
     for request in desk.tick() {
+        if request.isCommand { _ = commandPlans.take(request.id) }
         audit.append(actor: appActor, action: "request_expired", entry: nil, detail: "\(agentName(request)): \(requestSummary(request))",
                      result: "expired", durationMs: nil)
     }
@@ -206,12 +210,17 @@ func sendPush(_ settings: RemoteSettings, title: String, message: String, link: 
 
 func pushRequest(_ request: ApprovalDesk.Request, settings: RemoteSettings) async {
     let count = request.entries.count
-    let message = "\(agentName(request)) möchte \(count == 1 ? "1 Eintrag" : "\(count) Einträge") für \(minutes(request)) Minuten."
+    let message = request.isCommand
+        ? "\(agentName(request)) möchte einen Befehl ausführen."
+        : "\(agentName(request)) möchte \(count == 1 ? "1 Eintrag" : "\(count) Einträge") für \(minutes(request)) Minuten."
+    let title = request.isCommand ? "Finksafe: Befehl angefragt" : "Finksafe: Freigabe angefragt"
     if !settings.ntfyTopic.isEmpty,
-       let problem = await sendPush(settings, title: "Finksafe: Freigabe angefragt", message: message, link: "\(settings.origin)/r/\(request.id)") {
+       let problem = await sendPush(settings, title: title, message: message, link: "\(settings.origin)/r/\(request.id)") {
         logLine("finksafe-broker", "push failed: \(problem)")
     }
-    let payload = APNs.requestPayload(requestID: request.id, agent: agentName(request), entryCount: count, minutes: minutes(request))
+    let payload = request.isCommand
+        ? APNs.commandPayload(requestID: request.id, agent: agentName(request))
+        : APNs.requestPayload(requestID: request.id, agent: agentName(request), entryCount: count, minutes: minutes(request))
     _ = await apnsSender.broadcast(payload, settings: settings)
 }
 
@@ -254,6 +263,7 @@ func remoteStatus() -> [String: JSON] {
             "entry_names": .array(entryNames(request.entries).map { .string($0) }),
             "minutes": .number(Double(minutes(request))), "reason": .string(request.reason),
             "expires_in": .number(max(0, (request.expiresAt - now).rounded(.up))),
+            "kind": .string(request.isCommand ? "command" : "access"), "command": request.command ?? .null,
         ])
     }
     return ["remote": remote, "pending_requests": .array(pending)]
@@ -368,15 +378,25 @@ func handleRemote(_ op: String, _ request: JSON, actor: JSON = appActor) -> JSON
             if op == "remote_device_rename", let name { settings.devices[index].name = name } else { settings.devices.remove(at: index) }
         }
 
-    case "approve_request", "deny_request":
-        guard let id = text("id") else { return failure("bad_request") }
+    case "command_forget":
+        guard let entry = text("entry"), let command = text("command") else { return failure("bad_request") }
+        return forgetCommand(entry: entry, command: command, actor: actor)
+
+    case "toolbox":
+        guard case .object(var object) = toolboxJSON() else { return failure("internal") }
+        object["ok"] = .bool(true)
+        return .object(object)
+
+    case "approve_request", "deny_request", "command_approve":
+        guard let id = text("id") ?? text("request") else { return failure("bad_request") }
         let approver: Approver = actor == appActor ? .app : .cli(actor["name"]?.text ?? "?")
         var seconds: Double?
         if op == "approve_request", case .number(let minutes)? = request["minutes"] {
             guard (5...60).contains(minutes), minutes == minutes.rounded() else { return failure("invalid_duration") }
             seconds = minutes * 60
         }
-        let result = op == "approve_request" ? approveRequest(id, by: approver, seconds: seconds) : denyRequest(id, by: approver)
+        let remember = request["remember"] == .bool(true)
+        let result = op == "deny_request" ? denyRequest(id, by: approver) : approveRequest(id, by: approver, seconds: seconds, remember: remember)
         switch result {
         case .success: return status()
         case .failure(let problem): return failure(problem.code)

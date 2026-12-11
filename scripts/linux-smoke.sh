@@ -56,7 +56,8 @@ credentials=/run/credentials/finksafe.service
 
 # Layout as installed by scripts/install-linux.sh.
 install -m 0755 /bins/finksafe-broker /bins/finksafe-cli /usr/local/bin/
-install -d -m 0755 /usr/local/share/finksafe/plugins
+install -d -m 0755 /usr/local/share/finksafe/plugins /usr/local/share/finksafe/toolbox
+install -m 0644 /src/toolbox/*.json /usr/local/share/finksafe/toolbox/
 install -m 0644 /src/plugins/*.json /src/Tests/e2e/plugins/e2e-bearer.json /usr/local/share/finksafe/plugins/
 groupadd --system finksafe-admin
 useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --user-group finksafe

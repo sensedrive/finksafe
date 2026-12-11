@@ -1,0 +1,11 @@
+{
+  "id": "zugang",
+  "name": "Zugang (allgemein)",
+  "description": "Allgemeiner Zugang für Befehle: Adresse, Benutzer, Passwort oder Token (git, gh, curl, npm, restic …). Keine HTTP-Anfragen über Finksafe.",
+  "fields": [
+    { "key": "url", "label": "Adresse", "type": "url", "example": "https://gitlab.example.com" },
+    { "key": "user", "label": "Benutzer", "type": "text" },
+    { "key": "password", "label": "Passwort", "type": "secret" },
+    { "key": "token", "label": "Token", "type": "secret" }
+  ]
+}

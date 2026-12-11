@@ -1,0 +1,14 @@
+{
+  "id": "docker-login",
+  "name": "Docker-Anmeldung (docker login)",
+  "binaries": ["docker"],
+  "plugins": ["docker-registry"],
+  "stdin": "{{password}}",
+  "when_args": ["login", "--password-stdin"],
+  "persists": "~/.docker/config.json bzw. dem Docker-Credential-Helper (Schlüsselbund)",
+  "install": { "brew": "docker", "apt": "docker.io" },
+  "examples": [
+    ["docker", "login", "--username", "{{username}}", "--password-stdin", "{{registry}}"]
+  ],
+  "help": "Passwort über stdin (--password-stdin), nur bei „docker login“. Docker merkt sich die Anmeldung – danach kann jeder Prozess des Benutzers, auch ein Agent, sie lesen. Nach getaner Arbeit „docker logout {{registry}}“."
+}

@@ -1,0 +1,16 @@
+{
+  "id": "psql",
+  "name": "PostgreSQL (psql, pg_dump …)",
+  "binaries": ["psql", "pg_dump", "pg_restore", "pg_dumpall"],
+  "plugins": ["postgres"],
+  "env": {
+    "PGHOST": "{{host}}", "PGPORT": "{{port}}", "PGUSER": "{{user}}", "PGPASSWORD": "{{password}}",
+    "PGDATABASE": "{{database}}", "PGSSLMODE": "{{sslmode}}"
+  },
+  "install": { "brew": "libpq", "apt": "postgresql-client" },
+  "examples": [
+    ["psql", "-c", "select version()"],
+    ["pg_dump", "--schema-only", "--file", "/tmp/schema.sql"]
+  ],
+  "help": "Verbindung kommt aus den Feldern des Eintrags (PGHOST, PGPORT, PGUSER, PGDATABASE, PGSSLMODE); Passwort über PGPASSWORD. Homebrew installiert libpq ohne Verknüpfung: danach „brew link --force libpq“."
+}

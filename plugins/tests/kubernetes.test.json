@@ -1,0 +1,14 @@
+{
+  "plugin": "kubernetes",
+  "scenarios": [
+    {
+      "name": "Ohne HTTP: Prüfen und Anfragen werden nicht unterstützt",
+      "entry": { "kubeconfig": "apiVersion: v1\nkind: Config\nusers:\n- name: admin\n  user:\n    token: FAKE-KUBE-TOKEN-0001\n" },
+      "exchanges": [],
+      "actions": [
+        { "check": "not_supported" },
+        { "request": { "method": "GET", "path": "/" }, "expect_result": "not_supported" }
+      ]
+    }
+  ]
+}

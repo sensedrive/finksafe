@@ -1,0 +1,10 @@
+{
+  "id": "terraform-hcloud",
+  "name": "Terraform / OpenTofu (Hetzner Cloud)",
+  "binaries": ["terraform", "tofu"],
+  "plugins": ["hetzner-cloud"],
+  "env": { "HCLOUD_TOKEN": "{{token}}", "TF_VAR_hcloud_token": "{{token}}", "TF_IN_AUTOMATION": "1" },
+  "install": { "brew": "opentofu" },
+  "examples": [["terraform", "plan", "-input=false"], ["tofu", "plan", "-input=false"]],
+  "help": "Token für den hcloud-Provider über HCLOUD_TOKEN, zusätzlich als Variable hcloud_token (TF_VAR_hcloud_token). Achtung: Werte von Variablen können im State landen."
+}

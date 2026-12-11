@@ -1,0 +1,10 @@
+{
+  "id": "supabase",
+  "name": "Supabase (supabase)",
+  "binaries": ["supabase"],
+  "plugins": ["zugang", "bearer-api"],
+  "env": { "SUPABASE_ACCESS_TOKEN": "{{token}}" },
+  "install": { "brew": "supabase/tap/supabase" },
+  "examples": [["supabase", "projects", "list"]],
+  "help": "Persönliches Zugangstoken über SUPABASE_ACCESS_TOKEN. Nicht „supabase login“ verwenden – das speichert den Zugang."
+}

@@ -134,8 +134,10 @@ finksafe-cli key create buzz --entries hetzner-prod                          # z
 finksafe-cli key list | revoke <id>
 finksafe-cli requests                                                        # offene Anfragen der Agenten
 finksafe-cli approve <anfrage-id> [--minutes 5..60] | deny <anfrage-id>
+finksafe-cli approve <anfrage-id> [--remember]                              # Befehl: zeigt ihn, fragt nach; --remember merkt ihn
 finksafe-cli grants | lock
-finksafe-cli audit --limit 50
+finksafe-cli commands <eintrag> | commands forget <eintrag> <id>            # gemerkte Befehle
+finksafe-cli log [--commands] [--limit 50]                                  # Audit-Log (auch: audit)
 ```
 
 Geheimnisse nimmt `finksafe-cli` nie als Argument (Prozessliste, Shell-Verlauf): `--secret <feld>` fragt verdeckt,
@@ -158,6 +160,10 @@ Freigeben lässt sich auf drei Wegen: mit `unlock` und dem Agentenschlüssel (f�
 oder unterwegs per iPhone-App bzw. Passkey-Seite. Dafür wie auf dem Mac `finksafe-cli remote setup` (setzt
 `tailscale serve` für die Freigabeseite auf 127.0.0.1:47125), dann `finksafe-cli remote pair` bzw. `remote enroll` –
 der QR-Code erscheint im Terminal. Apple-Push spricht der Broker direkt per HTTP/2 an (libcurl mit nghttp2).
+
+Befehle ([Befehle über Finksafe](#befehle-über-finksafe)) schicken Agenten per MCP (`finksafe_exec`) oder mit
+`finksafe-cli run`; beides erreicht nur den Anfrageport. Sie laufen als Dienstbenutzer `finksafe` in dessen Sandbox,
+nicht als Benutzer des Agenten. Ohne Fernfreigabe bestätigt sie `finksafe-cli approve <anfrage-id> [--remember]`.
 
 ### Synchronisation mit Syncthing
 
@@ -193,8 +199,8 @@ make linux-install-test  # install-linux.sh mit echtem systemd (Ubuntu 24.04): D
 
 Beliebig viele Einträge pro Plugin, z. B. „Hetzner Prod“, „Hetzner Test“, „DO Kunde A“.
 
-`doctl` selbst wird nicht ausgeführt: Es würde das Token an einen Prozess geben, den der Agent steuert (und es mit
-`doctl auth init` auf die Platte schreiben). Das DigitalOcean-Plugin deckt dieselbe API ab.
+Für Werkzeuge wie `doctl`, `psql` oder `docker` gibt es [Befehle über Finksafe](#befehle-über-finksafe): Finksafe führt
+den Befehl aus und gibt das Geheimnis nur an diesen einen Prozess, nach Bestätigung durch dich.
 
 ## Freigaben und Agentenschlüssel
 
@@ -266,10 +272,13 @@ finksafe-cli remote setup        # Tailscale-Adresse, zufälliges ntfy-Thema, ta
 finksafe-cli remote test-push    # Testnachricht aufs iPhone
 finksafe-cli remote enroll       # Link + QR-Code: auf dem iPhone öffnen, „Passkey anlegen“ mit Face ID
 finksafe-cli remote status       # ohne Passwort: eingerichtet?, Passkeys, offene Anfragen
+finksafe-cli commands <eintrag>  # gemerkte Befehle eines Eintrags; commands forget <eintrag> <id> vergisst einen
+finksafe-cli log --commands      # Audit-Log, hier nur Befehle (--limit N, Standard 50)
 ```
 
 Weitere Befehle: `remote delete-passkey <id>`, `remote pair`, `remote apns …`, `remote delete-device <id>`,
-`remote disable`, Optionen siehe `finksafe-cli --help`.
+`remote disable`, Optionen siehe `finksafe-cli --help`. Ohne Passwort gehen nur `remote status`, `sync status` und die
+Agentenbefehle `run` und `toolbox` ([Befehle über Finksafe](#befehle-über-finksafe)).
 
 ### iPhone-App
 
@@ -277,7 +286,9 @@ Die Finksafe-App fürs iPhone (`ios/`, SwiftUI, iOS 17+, per TestFlight) ersetzt
 du willst – beides bleibt als Weg ohne App:
 - Push direkt von Apple (APNs, vom Mac gesendet), „Freigeben“ und „Ablehnen“ direkt in der Mitteilung;
 - offene Anfragen, laufende Freigaben mit Restzeit, alle Einträge, letzte Aktivität;
-- „Alles sperren“ und Einträge selbst freigeben (5–60 Minuten).
+- „Alles sperren“ und Einträge selbst freigeben (5–60 Minuten);
+- Befehle der Agenten ansehen und bestätigen (einmal oder „merken“, mit Face ID);
+- Tab „Tresor“: der synchronisierte Tresor (siehe [Synchronisation](#synchronisation)), Werte kopieren mit Face ID.
 
 Sicherheit: Beim Koppeln (QR-Code vom Mac, erzeugt nach Touch ID bzw. macOS-Passwort, 10 Minuten, einmal) legt das
 iPhone zwei Schlüssel im Secure Enclave an. Der **Geräteschlüssel** signiert Lesen, Ablehnen, Sperren; der
@@ -290,6 +301,31 @@ Einrichten (einmalig, `make ios-setup` führt durch): APNs-Schlüssel im Apple-D
 `finksafe-cli remote apns --team-id … --key-id … --key-file AuthKey_….p8` (oder in der App unter „Apple-Push“)
 hinterlegen, App-Eintrag in App Store Connect, `make testflight`, TestFlight auf dem iPhone, dann in der App „Mit Mac
 koppeln“ und am Mac „iPhone koppeln …“ bzw. `finksafe-cli remote pair`.
+
+## Synchronisation
+
+Derselbe Tresor auf mehreren Macs, Linux-Rechnern und dem iPhone, über einen Ordner, den ein beliebiger Dienst abgleicht
+(iCloud Drive, Syncthing, Dropbox …; [ADR 0003](docs/adr/0003-sync-ueber-verschluesselte-geraetedateien.md)). Jedes
+Gerät schreibt nur seine eigene, mit dem Tresorschlüssel verschlüsselte Datei `devices/<id>.fsync` – der Dienst sieht
+nur Chiffrat. Abgeglichen werden Einträge (samt gemerkter Befehle), Agentenschlüssel, gekoppelte iPhones und die
+Push-Einstellungen; Freigaben, Protokoll und die Passkeys der Freigabeseite (an die Adresse des Macs gebunden) bleiben
+pro Rechner. Gleichzeitige Änderungen desselben Eintrags: die spätere gewinnt, das Protokoll vermerkt die andere.
+
+- **Mac:** „Synchronisation“ → Ordner wählen (Vorschlag `iCloud Drive/Finksafe`) → „Neuen Verbund anlegen“; auf
+  weiteren Macs „Einem Verbund beitreten“.
+- **Beitreten:** Das neue Gerät zeigt einen Prüfcode (`ABCD-EFGH-IJKL`). Ein Gerät des Verbunds zeigt dieselbe
+  Anfrage; nur zulassen (Touch ID), wenn beide Codes gleich sind. Erst dann bekommt das neue Gerät den
+  Tresorschlüssel, verschlüsselt nur für sich.
+- **Entfernen:** erzeugt einen neuen Tresorschlüssel für die übrigen Geräte. Was das entfernte Gerät kannte, hatte es
+  – betroffene Zugangsdaten beim Dienst ändern.
+- **iPhone:** Einstellungen → „Tresor synchronisieren“ → Ordner in der Dateien-App wählen → Prüfcode am Mac zulassen.
+  Das iPhone liest nur ([ADR 0004](docs/adr/0004-iphone-zeigt-passwoerter-nur-mit-face-id.md)): Der Schlüssel liegt im
+  Secure Enclave bzw. Schlüsselbund hinter Face ID, Werte werden nie angezeigt, nur kopiert (60 Sekunden, nur dieses
+  Gerät).
+- **Terminal / Linux:** `finksafe-cli sync status | create <ordner> | join <ordner> | approve <id> | remove <id> | now | leave`.
+
+Mit Linux im Verbund braucht es einen Dienst für alle Geräte (iCloud Drive gibt es dort nicht), z. B. Syncthing – auf
+dem iPhone über eine Datei-App wie Möbius Sync.
 
 ## Audit-Log
 
@@ -375,6 +411,8 @@ Andere Agenten (z. B. Buzz) – stdio-Eintrag:
 | `unlock` | – (Schlüssel aus env) | `unlocked` + Einträge · `denied` · `not_configured` |
 | `request_access` | `entries` (Namen/ids), `minutes` (1–60), `reason`, `wait_seconds` (0–120); oder `request_id` zum Weiterwarten | `approved` · `pending` (+ `request_id`, erneut aufrufen) · `denied` · `expired` · `not_configured` · `too_many_requests` · `invalid_request` |
 | `lock` | – | `locked` |
+| `finksafe_toolbox` | – | `tools`: id, name, binaries, installed, path, entries (passende Einträge), examples, help, persists, install |
+| `finksafe_exec` | `entry`, `argv`, optional `tool`, `env`, `stdin`, `files`, `cwd`, `input`, `timeout_seconds` (1–600), `reason`, `wait_seconds` (0–120); oder `request_id` zum Weiterwarten | `ok` + `exit_code`, `stdout`, `stderr`, `truncated`, `redacted`, `timed_out`, `duration_ms` · `approval_required` (+ `request_id`, `risks`) · `denied` · `expired` · `locked` · `tool_missing` · `secret_in_arguments` · `unknown_field` · `invalid_request` · `cwd_missing` · `spawn_failed` · `too_many_requests` · `already_used` |
 
 Beispiel (MCP Inspector):
 
@@ -402,6 +440,139 @@ Finksafe garantiert für `request`:
 - Im Zweifel wird mehr geschwärzt (z. B. ein Datum unter `password_updated_at`). Was die Schwärzung nicht erkennen
   kann: ein Passwort ohne erkennbaren Schlüssel und ohne bekanntes Format mitten in Fließtext. Was erlaubt ist,
   entscheidet weiter der Zugang (Rolle, Token-Rechte) – was der Agent davon *sieht*, entscheidet Finksafe.
+
+## Befehle über Finksafe
+
+Manche Zugänge brauchen ein Kommandozeilenwerkzeug statt HTTP (`psql`, `mysqldump`, `docker login`, `kubectl`,
+`doctl` …). Der Agent nennt Finksafe den Befehl, Finksafe führt ihn mit dem Geheimnis aus und gibt Exit-Code und
+bereinigte Ausgabe zurück; das Geheimnis sieht der Agent nie
+([ADR 0006](docs/adr/0006-agenten-lassen-befehle-von-finksafe-ausfuehren.md)).
+
+- **Ohne Shell:** Der Befehl ist eine Argumentliste (`["psql", "-c", "select 1"]`); Pipes, Umleitungen, `~` und
+  `$VAR` gibt es nicht. Finksafe sucht das Programm im eigenen `PATH` und in `/opt/homebrew/bin`, `/usr/local/bin`,
+  `/usr/bin`, `/bin`, startet es mit schlanker Umgebung (`PATH`, `HOME`, `USER`, `LANG`, `TERM=dumb` und was das
+  Werkzeugprofil oder der Agent setzt) und bricht es nach `timeout_seconds` ab (1–600, Standard 120).
+- **Vorlagen:** `{{feld}}` setzt den Wert eines Feldes des Eintrags ein (`{{host}}`, `{{user}}` …), `{{files.NAME}}`
+  den Pfad einer Datei, die Finksafe nur für diesen Lauf schreibt (0600 in einem privaten Ordner, danach gelöscht).
+  Geheime Felder (Passwort, Token, privater Schlüssel; OTP ergibt den aktuellen Code) dürfen nur in `env`, `stdin` und
+  `files` stehen – nie im Befehl oder in `cwd` (`secret_in_arguments`), denn Argumente sieht jeder Prozess auf dem
+  Rechner. Ein unbekanntes Feld ergibt `unknown_field`, ein leeres optionales Feld eine leere Zeichenkette.
+- **Bestätigung:** Jeden neuen Befehl bestätigt der Mensch genau so, wie er laufen wird – am Mac (Touch ID), in der
+  iPhone-App, auf der Freigabeseite oder auf Linux mit `finksafe-cli approve`: „Einmal ausführen“ oder „Ausführen und
+  merken“. Gemerkte Befehle hängen am Eintrag (und synchronisieren mit ihm) und laufen ohne Rückfrage, aber nur
+  solange der Eintrag freigegeben ist (`unlock`, `request_access`; höchstens 60 Minuten). Jede Änderung – ein
+  Argument, eine Variable, das Verzeichnis – ist ein neuer Befehl.
+- **Risiken** stehen in jeder Bestätigung: Shells und Interpreter (`sh`, `python`, `node` …) führen beliebigen Code
+  aus; `cat`, `base64`, `echo` & Co. können ein Geheimnis lesbar ausgeben oder kopieren; Netzwerkwerkzeuge ohne Profil
+  (`curl`, `nc` …) können es verschicken; unbekannte Werkzeuge; Werkzeuge, die die Anmeldung selbst speichern
+  (`docker login` → `~/.docker/config.json`, dort kann ein Agent sie lesen); und wenn der Agent selbst bestimmt, wohin
+  das Geheimnis geht.
+- **Ausgabe:** stdout und stderr (je höchstens 1 MiB, sonst `truncated`) laufen durch dieselbe Schwärzung wie
+  `request`, dazu jeder geheime Wert des Eintrags, auch kodiert; `redacted` nennt die Anzahl.
+- **Protokoll:** Aktion `exec` mit dem Befehl, wie der Mensch ihn bestätigt hat (Dateien als `‹Datei NAME›`), und
+  dem Ergebnis (`exit 0`, `timeout` …); dazu `command_remember` und `command_forget`. In der App Filter „Befehle“, im
+  Terminal `finksafe-cli log --commands`.
+- **Linux:** Befehle laufen als Dienstbenutzer `finksafe` in der Sandbox des Dienstes, nicht als Benutzer des Agenten.
+
+### Über MCP
+
+Erst `finksafe_toolbox` (welches Werkzeug, welcher Eintrag passt, Beispiele), dann `finksafe_exec`:
+
+```json
+{ "entry": "db-prod", "argv": ["psql", "-c", "select count(*) from orders"], "reason": "Bestellungen zählen", "wait_seconds": 60 }
+```
+
+Der Aufruf wartet bis zu `wait_seconds` (Standard 60) auf die Bestätigung und führt dann aus. Kommt
+`approval_required` mit `request_id`, sagt der Agent dem Menschen Bescheid und ruft mit `request_id` erneut auf.
+
+### Im Terminal
+
+Für Agenten ohne MCP spricht `finksafe-cli run` denselben Anfrageport (`FINKSAFE_BROKER`, `FINKSAFE_AGENT_KEY`,
+`FINKSAFE_AGENT_NAME` wie beim MCP-Server) – ohne Passwort:
+
+```sh
+finksafe-cli toolbox                                                  # Werkzeuge, passende Einträge, Beispiele
+finksafe-cli run --entry db-prod -- psql -c 'select count(*) from orders'
+finksafe-cli run --entry db-prod --input-file import.sql -- psql      # nicht geheime Daten über stdin
+finksafe-cli run --entry api -- curl -H @{{files.auth}} https://api.example.com/me
+finksafe-cli run --entry server --reason "Logs ansehen" -- ssh -i {{files.key}} -o IdentitiesOnly=yes {{user}}@{{host}} journalctl -n 50
+finksafe-cli run --request <id> --wait 120                            # nach Exit 75: weiter auf die Bestätigung warten
+```
+
+`run` gibt stdout und stderr des Befehls aus und endet mit seinem Exit-Code; Hinweise (geschwärzt, gekürzt) stehen mit
+`finksafe:` auf stderr. Ohne `--entry` nimmt `run` den einen Eintrag, der zum Werkzeug passt. Ist
+`FINKSAFE_AGENT_KEY` gesetzt und der Eintrag nicht freigegeben, gibt `run` ihn vorher frei (`unlock`), damit gemerkte
+Befehle laufen. Weitere Optionen: `--tool`, `--stdin vorlage`, `--file NAME=vorlage`, `--cwd DIR` (relativ wird
+absolut; muss für Finksafe erreichbar sein), `--timeout S`, `--wait S`. Eigene Exit-Codes: 75 wartet auf Bestätigung
+(Anfrage-id auf stdout), 77 abgelehnt oder nicht freigegeben, 124 Zeitlimit, 126 nicht startbar, 127 Werkzeug fehlt,
+64 ungültig (z. B. `secret_in_arguments`), 69 Finksafe nicht erreichbar.
+
+Gemerkte Befehle verwaltet der Mensch in der App (Eintrag → „Gemerkte Befehle“ → „Vergessen“) oder im Terminal:
+
+```sh
+finksafe-cli commands db-prod                 # gemerkte Befehle mit id, Nutzung, zuletzt benutzt
+finksafe-cli commands forget db-prod <id>     # danach fragt Finksafe wieder
+finksafe-cli log --commands --limit 20        # Protokoll, nur Befehle
+```
+
+Auf dem Mac fragen `commands` und `log` nach dem macOS-Anmeldepasswort wie die übrigen Verwaltungsbefehle
+([Fernfreigabe per Terminal](#fernfreigabe-per-terminal-einrichten)); auf Linux gilt die Gruppe `finksafe-admin`.
+
+## Werkzeugkasten
+
+Werkzeugprofile (`toolbox/<id>.json`) sagen Finksafe, wie ein Werkzeug die Anmeldung bekommt. Der Agent nennt dann nur
+den Befehl, und die Bestätigung zeigt ein bekanntes Werkzeug statt „Unbekanntes Werkzeug“. Geladen werden sie wie
+Plugins: aus dem App-Bundle (`Resources/toolbox`), auf Linux aus `/usr/local/share/finksafe/toolbox`.
+
+```json
+{ "id": "psql", "name": "PostgreSQL (psql, pg_dump …)", "binaries": ["psql", "pg_dump", "pg_restore", "pg_dumpall"],
+  "plugins": ["postgres"],
+  "env": { "PGPASSWORD": "{{password}}", "PGHOST": "{{host}}", "PGPORT": "{{port}}", "PGUSER": "{{user}}", "PGDATABASE": "{{database}}" },
+  "stdin": null, "files": {}, "persists": null,
+  "install": { "brew": "libpq", "apt": "postgresql-client" },
+  "examples": [["psql", "-c", "select version()"]],
+  "help": "Verbindung kommt aus den Feldern des Eintrags (PGHOST/PGUSER …); Passwort über PGPASSWORD." }
+```
+
+- `binaries`: Programme, für die das Profil gilt (`argv[0]` ohne Pfad); `tool` in der Anfrage wählt eines ausdrücklich.
+  Passen mehrere Profile, gewinnt das zum Plugin des Eintrags.
+- `plugins`: zu welchen Einträgen (Plugin-id) das Werkzeug passt. Nur dann setzt Finksafe `env`/`stdin`/`files` des
+  Profils ein; sonst bestimmt der Agent selbst, wohin das Geheimnis geht, und die Bestätigung warnt davor.
+- `env`, `stdin`, `files`: wohin die Felder gehen – dieselben Vorlagen wie oben (geheime Felder also nie in `examples`).
+  Eine Datei, die mit `#!` beginnt, wird ausführbar (für `GIT_ASKPASS`/`SSH_ASKPASS`).
+- `when_args`: Das Profil gilt nur, wenn diese Argumente im Befehl stehen (z. B. `login --password-stdin` bei Docker,
+  damit `docker run -i` nie das Passwort auf stdin bekommt).
+- `persists`: wo das Werkzeug die Anmeldung selbst ablegt; die Bestätigung warnt davor.
+- `install` (Paket für `brew` bzw. `apt`), `examples` (fertige Argumentlisten), `help` (ein Satz für Agenten).
+
+Mitgeliefert:
+
+| Werkzeug | Eintrag (Plugin) | Anmeldung über |
+|---|---|---|
+| `psql`, `pg_dump`, `pg_restore`, `pg_dumpall` | `postgres` | `PGPASSWORD` (+ `PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE`, `PGSSLMODE`) |
+| `mysql`, `mysqldump`, `mariadb` … | `mysql` | `MYSQL_PWD` (+ `MYSQL_HOST`, `MYSQL_TCP_PORT`) |
+| `redis-cli` | `zugang` | `REDISCLI_AUTH` |
+| `doctl` · `hcloud` | `digitalocean` · `hetzner-cloud` | `DIGITALOCEAN_ACCESS_TOKEN` · `HCLOUD_TOKEN` |
+| `terraform`, `tofu` | `aws`, `digitalocean`, `hetzner-cloud` | Provider-Variablen (`AWS_*`, `DIGITALOCEAN_TOKEN`, `HCLOUD_TOKEN`, `TF_VAR_…`); ohne passenden Eintrag allgemein |
+| `gh` · `glab` | `zugang`, `bearer-api` · `zugang` | `GH_TOKEN` · `GITLAB_TOKEN` (+ `GITLAB_HOST`) |
+| `docker login` · `helm registry login` | `docker-registry` | Passwort über stdin, nur mit `--password-stdin`; beide speichern die Anmeldung danach selbst |
+| `kubectl` · `helm` | `kubernetes` | `KUBECONFIG` auf eine kurzlebige Datei aus dem kubeconfig-Feld |
+| `aws` · `rclone` | `aws` | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, Region · S3-Remote `s3:` über `RCLONE_CONFIG_S3_*` |
+| `ssh`, `scp`, `sftp`, `rsync` | `ssh` | Schlüssel als kurzlebige Datei (`-i {{files.key}} -o IdentitiesOnly=yes`), Passphrase/Passwort über `SSH_ASKPASS` |
+| `sshpass` | `ssh` | `SSHPASS` (`sshpass -e …`) |
+| `git` (HTTPS) | `zugang` | `GIT_ASKPASS` auf ein kurzlebiges Skript; Credential-Helper aus, nichts landet im Schlüsselbund |
+| `curl` | `zugang`, `bearer-api`, `digitalocean`, `hetzner-*` | `-H @{{files.auth}}` mit `Authorization: Bearer …` in der Datei |
+| `npm` | `zugang`, `bearer-api` | kurzlebige `.npmrc` mit `NPM_TOKEN` |
+| `wrangler` · `flyctl` · `vercel` · `netlify` | `zugang`, `bearer-api` | `CLOUDFLARE_API_TOKEN` · `FLY_API_TOKEN` · `VERCEL_TOKEN` · `NETLIFY_AUTH_TOKEN` |
+| `stripe` · `supabase` · `sentry-cli` | `zugang`, `bearer-api` | `STRIPE_API_KEY` · `SUPABASE_ACCESS_TOKEN` · `SENTRY_AUTH_TOKEN` |
+| `restic` · `borg` | `zugang` | `RESTIC_PASSWORD` (+ `RESTIC_REPOSITORY`) · `BORG_PASSPHRASE` (+ `BORG_REPO`) |
+
+Dazu Plugins ohne HTTP, nur für Befehle (bei ihnen entfällt „Verbindung testen“): `postgres`, `mysql`, `ssh`,
+`docker-registry`, `kubernetes`, `aws` und `zugang` (allgemein: Adresse, Benutzer, Passwort, Token).
+
+`finksafe-cli toolbox --doctor` zeigt, welche Werkzeuge auf dem Rechner von Finksafe installiert sind und welche
+fehlen, mit `brew install …` bzw. `sudo apt install …`. Geprüft wird im `PATH` von Finksafe; auf Linux zählen nur
+systemweit installierte Programme, denn der Dienstbenutzer `finksafe` sieht kein Home-Verzeichnis.
 
 ## Plugins entwickeln
 
@@ -438,7 +609,10 @@ Beispiel Payload (gekürzt):
 ```
 
 Referenz:
-- **Feldtypen:** `text`, `url`, `secret`, `totp` (liefert den aktuellen Code), `passkey`.
+- **Feldtypen:** `text`, `url`, `secret`, `totp` (liefert den aktuellen Code), `passkey`. `"multiline": true` bei
+  `text`/`secret` für mehrzeilige Werte (SSH-Schlüssel, kubeconfig).
+- **`base` fehlt:** Plugin ohne HTTP – nur für [Befehle](#befehle-über-finksafe); `request` und `check_login` antworten
+  `not_supported`.
 - **Platzhalter:** `{feld}`, `{base}`, oder ein Wert, den ein früherer Schritt extrahiert hat; `{{`/`}}` sind
   Klammern. Ein JSON-String, der genau `"{name}"` ist, setzt den Wert roh ein (z. B. eine Passkey-Antwort). Der
   Loader lehnt unbekannte Platzhalter ab.
@@ -528,16 +702,24 @@ Liegt `.env.agent` vor, lässt sie zusätzlich Claude Code im Container `list_en
 **Anfragekanal** (MCP-Server → Broker, TCP 127.0.0.1:47123, eine JSON-Zeile hin, eine zurück):
 `{"op":"list_entries"}`, `{"op":"check_login","entry"}`, `{"op":"request","entry","method","path","query","body"|"raw"}`,
 `{"op":"unlock","agent_key"}`, `{"op":"request_access","entries","minutes","reason","wait_seconds"|"request_id"}`, `{"op":"lock"}`,
-`{"op":"remote_admin","action","password",…}` (nur `finksafe-cli`; nicht über MCP oder Gateway).
+`{"op":"exec","entry","tool","argv","env","stdin","files","cwd","input","timeout_seconds","reason","wait_seconds"|"request_id"}`
+(Antwort `ok` mit `exit_code`, `stdout`, `stderr`, `redacted` …, oder `approval_required` mit `request_id` und `risks`),
+`{"op":"toolbox"}`, `{"op":"remote_admin","action","password",…}` (nur `finksafe-cli`; nicht über MCP oder Gateway;
+`status`, `sync_status`, `command_list`, `audit` ohne Passwort).
 
-**Freigabeseite** (HTTP 127.0.0.1:47125, im Tailnet per `tailscale serve` auf :47124): `GET /r/<id>`, `POST /r/<id>/options|approve|deny`,
-`GET /enroll/<token>`, `POST /enroll/<token>/options|finish`.
+**Freigabeseite** (HTTP 127.0.0.1:47125, im Tailnet per `tailscale serve` auf :47124): `GET /r/<id>` (Freigabe oder
+Befehl), `POST /r/<id>/options|approve|deny` (`approve` mit `"remember": true` merkt einen Befehl),
+`GET /enroll/<token>`, `POST /enroll/<token>/options|finish`, `POST /api/pair|challenge|call` (iPhone-App, signiert).
 
-**Steuerkanal** (App ↔ Broker, stdin/stdout, JSON-Zeilen, Antworten in Reihenfolge): `status`, `save_entry`,
-`delete_entry`, `check_entry`, `totp_code`, `passkey_create`, `passkey_delete`, `grant`, `lock`, `create_agent_key`,
-`revoke_agent_key`, `reload_vault`, `audit_log`, `remote_save`, `remote_disable`, `remote_enroll`,
-`remote_credential_delete`, `remote_credential_rename`, `remote_test_push`, `approve_request`, `deny_request`,
-`delete_vault` (nur Testprofil). Jede Anfrage des MCP-Servers trägt
+**Steuerkanal** (App ↔ Broker, stdin/stdout, JSON-Zeilen, Antworten in Reihenfolge; auf Linux dieselben Ops über
+`/run/finksafe/admin.sock`, ohne `copy_secret`, `totp_code`, `delete_vault`): `status`, `save_entry`,
+`delete_entry`, `check_entry`, `copy_secret`, `totp_code`, `passkey_create`, `passkey_delete`, `grant`, `lock`,
+`create_agent_key`, `revoke_agent_key`, `reload_vault`, `audit_log` (Filter `entry`, `agent`, `actions`),
+`remote_save`, `remote_disable`, `remote_enroll`, `remote_credential_delete`, `remote_credential_rename`,
+`remote_test_push`, `remote_pair`, `remote_apns_save`, `remote_apns_clear`, `remote_device_delete`,
+`remote_device_rename`, `approve_request`, `deny_request`, `command_approve` (`request`, `remember`),
+`command_forget` (`entry`, `command`), `toolbox`, `sync_status`, `sync_create`, `sync_join`, `sync_approve`,
+`sync_remove`, `sync_leave`, `sync_now`, `delete_vault` (nur Testprofil). Jede Anfrage des MCP-Servers trägt
 `agent` (`client`, `name`, `pid`, `key`) für das Audit-Log.
 
 ## Lizenz

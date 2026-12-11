@@ -1,0 +1,21 @@
+{
+  "id": "ssh",
+  "name": "SSH (ssh, scp, sftp, rsync)",
+  "binaries": ["ssh", "scp", "sftp", "rsync"],
+  "plugins": ["ssh"],
+  "env": {
+    "SSH_ASKPASS": "{{files.askpass}}", "SSH_ASKPASS_REQUIRE": "force",
+    "FINKSAFE_SSH_PASSPHRASE": "{{passphrase}}", "FINKSAFE_SSH_PASSWORD": "{{password}}"
+  },
+  "files": {
+    "key": "{{private_key}}\n",
+    "askpass": "#!/bin/sh\ncase \"$1\" in\n  *assphrase*) printf '%s\\n' \"$FINKSAFE_SSH_PASSPHRASE\" ;;\n  *assword*) printf '%s\\n' \"$FINKSAFE_SSH_PASSWORD\" ;;\n  *) exit 1 ;;\nesac\n"
+  },
+  "install": { "apt": "openssh-client rsync" },
+  "examples": [
+    ["ssh", "-i", "{{files.key}}", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=accept-new", "-p", "{{port}}", "{{user}}@{{host}}", "uptime"],
+    ["scp", "-i", "{{files.key}}", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=accept-new", "-P", "{{port}}", "{{user}}@{{host}}:/var/log/syslog", "/tmp/syslog"],
+    ["rsync", "-az", "-e", "ssh -i {{files.key}} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -p {{port}}", "{{user}}@{{host}}:/srv/app/", "/tmp/app/"]
+  ],
+  "help": "Der Schlüssel liegt nur während des Befehls in einer temporären Datei: „-i {{files.key}} -o IdentitiesOnly=yes“ angeben. Passphrase und Passwort beantwortet ein Askpass-Skript (SSH_ASKPASS, OpenSSH ab 8.4). Neue Server mit „-o StrictHostKeyChecking=accept-new“."
+}

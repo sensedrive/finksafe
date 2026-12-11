@@ -1,0 +1,21 @@
+{
+  "id": "git",
+  "name": "Git über HTTPS",
+  "binaries": ["git"],
+  "plugins": ["zugang"],
+  "env": {
+    "GIT_ASKPASS": "{{files.askpass}}", "GIT_TERMINAL_PROMPT": "0",
+    "FINKSAFE_GIT_USER": "{{user}}", "FINKSAFE_GIT_TOKEN": "{{token}}", "FINKSAFE_GIT_PASSWORD": "{{password}}",
+    "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "credential.helper", "GIT_CONFIG_VALUE_0": ""
+  },
+  "files": {
+    "askpass": "#!/bin/sh\ncase \"$1\" in\n  Username*) printf '%s\\n' \"${FINKSAFE_GIT_USER:-x-access-token}\" ;;\n  Password*) printf '%s\\n' \"${FINKSAFE_GIT_TOKEN:-$FINKSAFE_GIT_PASSWORD}\" ;;\n  *) exit 1 ;;\nesac\n"
+  },
+  "install": { "brew": "git", "apt": "git" },
+  "examples": [
+    ["git", "ls-remote", "{{url}}"],
+    ["git", "clone", "https://git.example.com/team/repo.git", "/tmp/repo"],
+    ["git", "push", "origin", "main"]
+  ],
+  "help": "Git fragt Benutzer und Token über ein Askpass-Skript ab (GIT_ASKPASS); der Credential-Helper ist abgeschaltet, damit nichts im Schlüsselbund landet. Achtung: Git-Hooks im Arbeitsordner laufen mit und sehen das Token."
+}

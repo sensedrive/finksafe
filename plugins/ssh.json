@@ -1,0 +1,13 @@
+{
+  "id": "ssh",
+  "name": "SSH-Zugang",
+  "description": "Server-Zugang für ssh, scp und rsync – mit privatem Schlüssel oder Passwort. Keine HTTP-Anfragen.",
+  "fields": [
+    { "key": "host", "label": "Host", "type": "text", "required": true, "example": "server.example.com" },
+    { "key": "port", "label": "Port", "type": "text", "default": "22" },
+    { "key": "user", "label": "Benutzer", "type": "text", "required": true, "example": "deploy" },
+    { "key": "private_key", "label": "Privater Schlüssel", "type": "secret", "multiline": true, "help": "Inhalt der Schlüsseldatei (-----BEGIN OPENSSH PRIVATE KEY----- …)" },
+    { "key": "passphrase", "label": "Passphrase des Schlüssels", "type": "secret" },
+    { "key": "password", "label": "Passwort", "type": "secret", "help": "Nur ohne Schlüssel nötig" }
+  ]
+}

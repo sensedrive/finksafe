@@ -1,0 +1,14 @@
+{
+  "id": "kubectl",
+  "name": "Kubernetes (kubectl)",
+  "binaries": ["kubectl"],
+  "plugins": ["kubernetes"],
+  "env": { "KUBECONFIG": "{{files.kubeconfig}}" },
+  "files": { "kubeconfig": "{{kubeconfig}}" },
+  "install": { "brew": "kubernetes-cli", "apt": "kubectl" },
+  "examples": [
+    ["kubectl", "get", "pods", "--all-namespaces"],
+    ["kubectl", "rollout", "status", "deployment/app", "--namespace", "app"]
+  ],
+  "help": "Die kubeconfig des Eintrags liegt nur während des Befehls in einer temporären Datei (KUBECONFIG). „kubectl config view --raw“ würde sie ausgeben – die Ausgabe wird geschwärzt."
+}

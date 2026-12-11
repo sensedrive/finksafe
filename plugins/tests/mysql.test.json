@@ -1,0 +1,14 @@
+{
+  "plugin": "mysql",
+  "scenarios": [
+    {
+      "name": "Ohne HTTP: Prüfen und Anfragen werden nicht unterstützt",
+      "entry": { "host": "db.example.com", "user": "app", "password": "FAKE-MYSQL-PASSWORD-0001" },
+      "exchanges": [],
+      "actions": [
+        { "check": "not_supported" },
+        { "request": { "method": "GET", "path": "/" }, "expect_result": "not_supported" }
+      ]
+    }
+  ]
+}

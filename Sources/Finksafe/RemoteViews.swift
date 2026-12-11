@@ -566,10 +566,11 @@ struct RemoteSetupView: View {
     }
 }
 
-/// One banner row per pending `request_access` request, at the top of the detail area.
+/// One banner row per pending request, at the top of the detail area. Command requests open the approval sheet.
 struct PendingRequestBanner: View {
     @EnvironmentObject private var model: AppModel
     @State private var working: Set<String> = []
+    @State private var shownCommand: String?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -577,16 +578,21 @@ struct PendingRequestBanner: View {
                 row(request)
             }
         }
+        .sheet(isPresented: Binding(get: { shownCommand != nil }, set: { if !$0 { shownCommand = nil } })) {
+            if let id = shownCommand {
+                CommandApprovalSheet(requestID: id).environmentObject(model)
+            }
+        }
     }
 
     private func row(_ request: PendingRequest) -> some View {
         HStack(spacing: 12) {
-            Image(systemName: "hand.raised.fill")
+            Image(systemName: request.command == nil ? "hand.raised.fill" : "terminal.fill")
                 .font(.title2)
                 .foregroundStyle(.white)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text("\(request.agentName) bittet um Freigabe: \(request.entryNames.joined(separator: ", ")) · \(request.minutes) Min.")
+                    Text(title(request))
                         .fontWeight(.medium)
                         .lineLimit(2)
                     if request.agentVerified {
@@ -609,8 +615,12 @@ struct PendingRequestBanner: View {
                 Button("Ablehnen") {
                     Task { await run(request) { await model.denyRequest(request) } }
                 }
-                Button("Freigeben …") {
-                    Task { await run(request) { await model.approveRequest(request) } }
+                if request.command != nil {
+                    Button("Ansehen …") { shownCommand = request.id }
+                } else {
+                    Button("Freigeben …") {
+                        Task { await run(request) { await model.approveRequest(request) } }
+                    }
                 }
             }
             .disabled(working.contains(request.id) || !model.brokerRunning)
@@ -618,6 +628,13 @@ struct PendingRequestBanner: View {
         .padding(12)
         .background(Color.orange.gradient)
         .overlay(alignment: .bottom) { Divider() }
+    }
+
+    private func title(_ request: PendingRequest) -> String {
+        if let command = request.command {
+            return "\(request.agentName) möchte einen Befehl ausführen: \(command.program) für \(command.entryName)"
+        }
+        return "\(request.agentName) bittet um Freigabe: \(request.entryNames.joined(separator: ", ")) · \(request.minutes) Min."
     }
 
     private func run(_ request: PendingRequest, _ action: () async -> Void) async {

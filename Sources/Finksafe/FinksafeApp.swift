@@ -7,6 +7,15 @@ struct FinksafeApp: App {
     @StateObject private var model = AppModel()
     @StateObject private var updates = UpdateModel()
 
+    init() {
+        #if DEBUG
+        if let dir = ProcessInfo.processInfo.environment["FINKSAFE_RENDER_SHOTS"] {
+            ShotRenderer.run(into: URL(fileURLWithPath: dir))
+            exit(0)
+        }
+        #endif
+    }
+
     var body: some Scene {
         Window("Finksafe", id: "main") {
             RootView()

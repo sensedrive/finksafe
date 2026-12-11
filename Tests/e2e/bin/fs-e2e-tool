@@ -1,0 +1,41 @@
+#!/bin/sh
+# Stand-in command-line tool for the e2e suite (Befehle, docs/adr/0006). Prints length and SHA-256 of what Finksafe
+# injected (env FS_E2E_TOKEN, stdin with --stdin, a file with --file PATH) – never the value itself, except with --leak,
+# which prints the raw token and its base64 form on stdout and stderr (the broker must scrub both).
+#   fs-e2e-tool [--stdin] [--file PATH] [--leak] [--sleep SECONDS] [--exit CODE] [--label TEXT]
+digest() { /usr/bin/shasum -a 256 | cut -d ' ' -f 1; }
+size() { wc -c | tr -d ' '; }
+stdin=0 file='' leak=0 pause=0 code=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --stdin) stdin=1 ;;
+    --file) file="$2"; shift ;;
+    --leak) leak=1 ;;
+    --sleep) pause="$2"; shift ;;
+    --exit) code="$2"; shift ;;
+    --label) echo "label=$2"; shift ;;
+    *) echo "arg=$1" ;;
+  esac
+  shift
+done
+echo "env_len=$(printf %s "$FS_E2E_TOKEN" | size)"
+echo "env_sha=$(printf %s "$FS_E2E_TOKEN" | digest)"
+echo "url=$FS_E2E_URL"
+if [ "$stdin" = 1 ]; then
+  data="$(cat)"
+  echo "stdin_len=$(printf %s "$data" | size)"
+  echo "stdin_sha=$(printf %s "$data" | digest)"
+fi
+if [ -n "$file" ]; then
+  echo "file_path=$file"
+  echo "file_mode=$(stat -f %Lp "$file")"
+  echo "file_len=$(size <"$file")"
+  echo "file_sha=$(digest <"$file")"
+fi
+if [ "$leak" = 1 ]; then
+  echo "leak=$FS_E2E_TOKEN"
+  echo "b64=$(printf %s "$FS_E2E_TOKEN" | base64)"
+  echo "leak_err=$FS_E2E_TOKEN" >&2
+fi
+[ "$pause" = 0 ] || sleep "$pause"
+exit "$code"

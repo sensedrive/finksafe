@@ -99,9 +99,15 @@ func auditActionLabel(_ action: String) -> String {
     case "sync_remove": return "Gerät entfernt"
     case "sync_leave": return "Sync-Verbund verlassen"
     case "sync_overwritten": return "Änderung beim Abgleich überschrieben"
+    case "exec": return "Befehl ausgeführt"
+    case "command_remember": return "Befehl gemerkt"
+    case "command_forget": return "Befehl vergessen"
     default: return action
     }
 }
+
+/// Audit actions of the „Befehle“ filter.
+let auditCommandActions = ["exec", "command_remember", "command_forget"]
 
 /// Green for success, red for client errors and refusals, orange for locked/expired, nil otherwise.
 func auditResultColor(_ result: String?) -> Color? {
@@ -113,11 +119,14 @@ func auditResultColor(_ result: String?) -> Color? {
         default: return nil
         }
     }
+    if result.hasPrefix("exit "), let code = Int(result.dropFirst(5)) {
+        return code == 0 ? .green : .red
+    }
     switch result {
     case "ok", "success", "unlocked": return .green
     case "denied": return .red
-    case "locked", "expired": return .orange
-    default: return result.hasPrefix("invalid") ? .red : nil
+    case "locked", "expired", "timeout", "not_granted": return .orange
+    default: return result.hasPrefix("invalid") || result == "secret_in_arguments" ? .red : nil
     }
 }
 

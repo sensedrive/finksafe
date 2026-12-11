@@ -1,0 +1,12 @@
+{
+  "id": "curl",
+  "name": "curl mit Bearer-Token",
+  "binaries": ["curl"],
+  "plugins": ["zugang", "bearer-api", "digitalocean", "hetzner-cloud", "hetzner-api"],
+  "files": { "auth": "Authorization: Bearer {{token}}\n" },
+  "install": { "brew": "curl", "apt": "curl" },
+  "examples": [
+    ["curl", "--silent", "--show-error", "--header", "@{{files.auth}}", "https://api.example.com/v1/me"]
+  ],
+  "help": "Der Header liegt in einer temporären Datei: „--header @{{files.auth}}“. Prüfe die Adresse – curl schickt den Header an jeden Server. Für HTTP-Plugins ist „request“ der bessere Weg."
+}

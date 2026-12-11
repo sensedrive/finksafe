@@ -1,0 +1,12 @@
+{
+  "id": "mysql",
+  "name": "MySQL / MariaDB",
+  "description": "Zugang zu einer MySQL- oder MariaDB-Datenbank für Befehle (mysql, mysqldump, mariadb …). Keine HTTP-Anfragen.",
+  "fields": [
+    { "key": "host", "label": "Host", "type": "text", "required": true, "example": "db.example.com" },
+    { "key": "port", "label": "Port", "type": "text", "default": "3306" },
+    { "key": "user", "label": "Benutzer", "type": "text", "required": true, "example": "app" },
+    { "key": "password", "label": "Passwort", "type": "secret", "required": true },
+    { "key": "database", "label": "Datenbank", "type": "text", "example": "app_production" }
+  ]
+}

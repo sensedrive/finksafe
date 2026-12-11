@@ -1,0 +1,13 @@
+{
+  "id": "hcloud",
+  "name": "Hetzner Cloud (hcloud)",
+  "binaries": ["hcloud"],
+  "plugins": ["hetzner-cloud"],
+  "env": { "HCLOUD_TOKEN": "{{token}}" },
+  "install": { "brew": "hcloud", "apt": "hcloud-cli" },
+  "examples": [
+    ["hcloud", "server", "list"],
+    ["hcloud", "server", "create-image", "--type", "snapshot", "--description", "vor Update", "my-server"]
+  ],
+  "help": "Token über HCLOUD_TOKEN. Nicht „hcloud context create“ verwenden – das legt das Token in ~/.config/hcloud/cli.toml ab."
+}

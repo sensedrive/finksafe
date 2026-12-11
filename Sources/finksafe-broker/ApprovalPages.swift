@@ -65,6 +65,43 @@ enum ApprovalPages {
         """, attributes: #" data-page="approve" data-id="\#(escape(id))" data-expires="\#(expiresIn)""#)
     }
 
+    static func command(id: String, agent: String, verified: Bool, client: String?, reason: String, entry: String, argv: [String],
+                        envKeys: [String], stdin: Bool, files: [String], cwd: String?, risks: [String], persists: String?,
+                        expiresIn: Int) -> String {
+        let badge = verified ? #" <span class="badge">bestätigt</span>"# : ""
+        let clientLine = client.map { #"<p class="muted">\#(escape($0))</p>"# } ?? ""
+        let reasonLine = reason.isEmpty ? "" : #"<blockquote>„\#(escape(reason))“</blockquote>"#
+        // Each argument in its own box: spaces inside an argument stay distinguishable from separators.
+        let command = argv.map { #"<span class="arg">\#(escape($0))</span>"# }.joined(separator: " ")
+        var targets = envKeys.map { "Umgebungsvariable \($0)" }
+        if stdin { targets.append("Standardeingabe") }
+        targets += files.map { "Datei „\($0)“ (nur für diesen Lauf)" }
+        let targetList = targets.isEmpty ? "<li>nirgends – der Befehl bekommt kein Geheimnis</li>"
+            : targets.map { "<li>\(escape($0))</li>" }.joined()
+        let riskList = risks.map { #"<li class="risk">\#(escape($0))</li>"# }.joined()
+        let persistLine = persists.map { #"<p class="risk">Speichert die Anmeldung in \#(escape($0)) – dort kann ein Agent sie lesen.</p>"# } ?? ""
+        return page("Befehl angefragt", body: """
+        <h1>Befehl angefragt</h1>
+        <p class="agent"><strong>\(escape(agent))</strong>\(badge)</p>
+        \(clientLine)
+        \(reasonLine)
+        <p class="meta">Eintrag <strong>\(escape(entry))</strong>\(cwd.map { " · im Ordner <code>\(escape($0))</code>" } ?? "")</p>
+        <pre class="command">\(command)</pre>
+        <p class="meta">Das Geheimnis geht an:</p>
+        <ul class="targets">\(targetList)</ul>
+        \(riskList.isEmpty ? "" : #"<ul class="risks">\#(riskList)</ul>"#)
+        \(persistLine)
+        <p class="meta">Anfrage läuft ab in <span id="countdown">\(expiresIn / 60):\(String(format: "%02d", expiresIn % 60))</span></p>
+        <p class="hint">Bestätige nur, wenn du den Befehl verstehst und er das Geheimnis weder ausgibt noch weiterschickt.</p>
+        <div class="actions">
+        <button id="approve" class="primary" type="button">Einmal ausführen</button>
+        <button id="remember" type="button">Ausführen und merken</button>
+        <button id="deny" type="button">Ablehnen</button>
+        </div>
+        <p id="result" role="status"></p>
+        """, attributes: #" data-page="command" data-id="\#(escape(id))" data-expires="\#(expiresIn)""#)
+    }
+
     static func enroll(token: String) -> String {
         page("Passkey einrichten", body: """
         <h1>Passkey für Fernfreigaben</h1>
@@ -110,7 +147,7 @@ enum ApprovalPages {
     function busy(on) { document.querySelectorAll("button, input").forEach(el => { el.disabled = on; }); }
     function done(text, tone) { busy(true); show(text, tone); document.querySelector(".actions")?.remove(); }
 
-    async function approve(id) {
+    async function approve(id, remember) {
       busy(true);
       show("Warte auf Face ID …");
       try {
@@ -125,8 +162,11 @@ enum ApprovalPages {
             clientDataJSON: b64.fromBuf(r.clientDataJSON), authenticatorData: b64.fromBuf(r.authenticatorData),
             signature: b64.fromBuf(r.signature), userHandle: r.userHandle ? b64.fromBuf(r.userHandle) : null,
           },
+          remember: remember === true,
         });
-        done(`Freigegeben für ${answer.minutes} Minuten.`, "ok");
+        done(data.page === "command"
+          ? (remember ? "Bestätigt und gemerkt – der Befehl läuft." : "Bestätigt – der Befehl läuft einmal.")
+          : `Freigegeben für ${answer.minutes} Minuten.`, "ok");
       } catch (error) {
         busy(false);
         show(error.name === "NotAllowedError" ? "Abgebrochen." : error.message, "denied");
@@ -179,8 +219,9 @@ enum ApprovalPages {
     }
 
     const data = document.body.dataset;
-    if (data.page === "approve") {
-      document.getElementById("approve").addEventListener("click", () => approve(data.id));
+    if (data.page === "approve" || data.page === "command") {
+      document.getElementById("approve").addEventListener("click", () => approve(data.id, false));
+      document.getElementById("remember")?.addEventListener("click", () => approve(data.id, true));
       document.getElementById("deny").addEventListener("click", () => deny(data.id));
       countdown(Number(data.expires));
     } else if (data.page === "enroll") {
@@ -207,6 +248,10 @@ enum ApprovalPages {
     .entries span { color: var(--muted); font-size: 14px; }
     .meta { margin: 14px 0 0; color: var(--muted); }
     .hint { margin: 18px 0 0; font-size: 15px; }
+    .command { margin: 14px 0 0; padding: 12px 14px; font: 14px/1.6 ui-monospace, Menlo, monospace; white-space: pre-wrap; word-break: break-all; background: var(--card); border: 1px solid var(--line); border-radius: 10px; }
+    .command .arg { padding: 1px 3px; border-radius: 4px; background: var(--bg); }
+    .targets, .risks { margin: 6px 0 0; padding-left: 20px; }
+    .risk { color: var(--bad); font-weight: 600; }
     label { display: block; margin: 18px 0 6px; font-weight: 600; }
     input { width: 100%; padding: 12px 14px; font: inherit; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 10px; }
     .actions { display: flex; flex-direction: column; gap: 10px; margin-top: 22px; }

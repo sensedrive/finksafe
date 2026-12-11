@@ -1,0 +1,10 @@
+{
+  "id": "wrangler",
+  "name": "Cloudflare (wrangler)",
+  "binaries": ["wrangler"],
+  "plugins": ["zugang", "bearer-api"],
+  "env": { "CLOUDFLARE_API_TOKEN": "{{token}}" },
+  "install": { "npm": "wrangler" },
+  "examples": [["wrangler", "whoami"], ["wrangler", "deploy"]],
+  "help": "Token über CLOUDFLARE_API_TOKEN; die Konto-ID gibst du bei Bedarf als env CLOUDFLARE_ACCOUNT_ID an. Nicht „wrangler login“ verwenden – das speichert den Zugang."
+}

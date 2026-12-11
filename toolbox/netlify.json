@@ -1,0 +1,10 @@
+{
+  "id": "netlify",
+  "name": "Netlify (netlify)",
+  "binaries": ["netlify"],
+  "plugins": ["zugang", "bearer-api"],
+  "env": { "NETLIFY_AUTH_TOKEN": "{{token}}" },
+  "install": { "npm": "netlify-cli" },
+  "examples": [["netlify", "status"], ["netlify", "deploy", "--prod"]],
+  "help": "Token über NETLIFY_AUTH_TOKEN. Nicht „netlify login“ verwenden – das speichert den Zugang."
+}

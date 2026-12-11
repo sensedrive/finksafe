@@ -39,7 +39,9 @@ func verifyLoginPassword(_ password: String) -> Bool {
 let remoteAdminActions: Set<String> = [
     "status", "setup", "enroll", "test_push", "delete_passkey", "disable", "pair", "apns", "delete_device",
     "sync_status", "sync_create", "sync_join", "sync_approve", "sync_remove", "sync_leave", "sync_now",
+    "command_list", "command_forget", "audit",
 ]
+let readOnlyAdminActions: Set<String> = ["status", "sync_status", "command_list", "audit"]
 
 /// Request-channel op `remote_admin` (see README „Fernfreigabe per Terminal“).
 func remoteAdmin(_ request: JSON, record: (VaultEntry?, String?, String) -> Void) async -> JSON {
@@ -48,8 +50,8 @@ func remoteAdmin(_ request: JSON, record: (VaultEntry?, String?, String) -> Void
         return statusReply("invalid_request")
     }
     #if os(macOS)
-    // The status queries need no password.
-    if action != "sync_status", action != "status" {
+    // Read-only queries need no password: nothing secret, and the audit file is readable by the user anyway.
+    if !readOnlyAdminActions.contains(action) {
         guard !adminGate.blocked else {
             record(nil, action, "blocked")
             return statusReply("blocked")
@@ -77,6 +79,28 @@ func remoteAdminAction(_ action: String, _ request: JSON, actor: JSON, record: (
         // Names, fingerprints, folder – no keys.
         record(nil, "sync_status", "ok")
         return .object(["status": .string("ok"), "sync": syncStatusJSON()])
+    }
+
+    if action == "command_list" {
+        guard case .string(let reference)? = request["entry"], let entry = vault.snapshot().entry(reference) else {
+            record(nil, action, "unknown_entry")
+            return statusReply("unknown_entry")
+        }
+        record(entry, action, "ok")
+        return .object(["status": .string("ok"), "entry": .string(entry.id), "entry_name": .string(entry.name), "commands": rememberedJSON(entry)])
+    }
+
+    if action == "audit" {
+        let limit: Int = if case .number(let value)? = request["limit"], value.isFinite { Int(min(max(value, 1), 1000)) } else { 50 }
+        let actions: Set<String>? = if case .array(let items)? = request["actions"] {
+            Set(items.compactMap { if case .string(let value) = $0 { value } else { nil } })
+        } else { nil }
+        let page = audit.page(limit: limit, beforeSeq: nil, entry: nil, agent: nil, actions: actions)
+        record(nil, action, "ok")
+        return .object([
+            "status": .string("ok"), "integrity": .string(page.integrity.rawValue), "total": .number(Double(page.total)),
+            "records": .array(page.records),
+        ])
     }
 
     if action == "status" {
@@ -174,6 +198,12 @@ func remoteAdminAction(_ action: String, _ request: JSON, actor: JSON, record: (
         return outcome(run(action, params)) { reply in
             ["sync": reply["sync"] ?? .null, "fingerprint": reply["fingerprint"] ?? .null]
         }
+
+    case "command_forget":
+        guard case .string(let entry)? = request["entry"], case .string(let command)? = request["command"] else {
+            return statusReply("invalid_request")
+        }
+        return outcome(run("command_forget", ["entry": .string(entry), "command": .string(command)]))
 
     default: // disable
         return outcome(run("remote_disable"))

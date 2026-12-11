@@ -1,0 +1,13 @@
+{
+  "id": "glab",
+  "name": "GitLab CLI (glab)",
+  "binaries": ["glab"],
+  "plugins": ["zugang"],
+  "env": { "GITLAB_TOKEN": "{{token}}", "GITLAB_HOST": "{{url}}" },
+  "install": { "brew": "glab", "apt": "glab" },
+  "examples": [
+    ["glab", "api", "user"],
+    ["glab", "mr", "list", "--repo", "GROUP/PROJECT"]
+  ],
+  "help": "Token über GITLAB_TOKEN; Adresse des Eintrags als GITLAB_HOST (z. B. https://gitlab.example.com, leer = gitlab.com). Nicht „glab auth login“ verwenden – das speichert den Zugang."
+}

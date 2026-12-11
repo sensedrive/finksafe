@@ -1,0 +1,13 @@
+{
+  "id": "doctl",
+  "name": "DigitalOcean (doctl)",
+  "binaries": ["doctl"],
+  "plugins": ["digitalocean"],
+  "env": { "DIGITALOCEAN_ACCESS_TOKEN": "{{token}}" },
+  "install": { "brew": "doctl" },
+  "examples": [
+    ["doctl", "account", "get"],
+    ["doctl", "compute", "droplet", "list", "--format", "ID,Name,PublicIPv4"]
+  ],
+  "help": "Token über DIGITALOCEAN_ACCESS_TOKEN. Nicht „doctl auth init“ verwenden – das legt das Token in der doctl-Konfiguration ab."
+}

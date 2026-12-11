@@ -1,0 +1,14 @@
+{
+  "plugin": "ssh",
+  "scenarios": [
+    {
+      "name": "Ohne HTTP: Prüfen und Anfragen werden nicht unterstützt",
+      "entry": { "host": "server.example.com", "user": "deploy", "private_key": "-----BEGIN OPENSSH PRIVATE KEY-----\nFAKEKEYFAKEKEYFAKEKEY\n-----END OPENSSH PRIVATE KEY-----\n" },
+      "exchanges": [],
+      "actions": [
+        { "check": "not_supported" },
+        { "request": { "method": "GET", "path": "/" }, "expect_result": "not_supported" }
+      ]
+    }
+  ]
+}

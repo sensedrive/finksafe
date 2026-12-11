@@ -21,12 +21,43 @@ struct DeviceStatus: Equatable {
     }
 
     struct Request: Equatable, Identifiable {
+        enum Kind: String, Equatable { case access, command }
+
         var id: String
+        var kind: Kind = .access
         var agent: Agent
         var entries: [RequestEntry]
+        /// 0 for command requests.
         var minutes: Int
         var reason: String
         var expiresIn: Double
+        /// Set for command requests.
+        var command: Command?
+    }
+
+    struct Risk: Equatable {
+        var code: String
+        /// German text from the Mac.
+        var text: String
+    }
+
+    /// A command an agent wants to run with an entry's secret, as the Mac will run it.
+    struct Command: Equatable {
+        var entry: String
+        var entryName: String
+        /// Arguments for humans: non-secret fields filled, temp files as „‹Datei x›“.
+        var argvDisplay: [String]
+        /// Environment variables the Mac sets (names only).
+        var envKeys: [String]
+        /// Standard input receives something (secret or input).
+        var stdin: Bool
+        /// Temp file names.
+        var files: [String]
+        var cwd: String?
+        var tool: String?
+        var risks: [Risk]
+        /// Where the tool stores the login, if it does.
+        var persists: String?
     }
 
     struct Grant: Equatable, Identifiable {
@@ -105,7 +136,7 @@ extension DeviceStatus.RequestEntry: Decodable {
 }
 
 extension DeviceStatus.Request: Decodable {
-    private enum CodingKeys: String, CodingKey { case id, agent, entries, minutes, reason
+    private enum CodingKeys: String, CodingKey { case id, kind, agent, entries, minutes, reason, command
         case expiresIn = "expires_in"
     }
 
@@ -118,6 +149,40 @@ extension DeviceStatus.Request: Decodable {
         minutes = Int((try c.decodeIfPresent(Double.self, forKey: .minutes) ?? 0).rounded())
         reason = try c.decodeIfPresent(String.self, forKey: .reason) ?? ""
         expiresIn = try c.decodeIfPresent(Double.self, forKey: .expiresIn) ?? 0
+        command = try c.decodeIfPresent(DeviceStatus.Command.self, forKey: .command)
+        // A command request must never be approved as an access request.
+        let kindText = try c.decodeIfPresent(String.self, forKey: .kind)
+        kind = kindText == "command" || command != nil ? .command : .access
+    }
+}
+
+extension DeviceStatus.Risk: Decodable {
+    private enum CodingKeys: String, CodingKey { case code, text }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        code = try c.decodeIfPresent(String.self, forKey: .code) ?? ""
+        text = try c.decodeIfPresent(String.self, forKey: .text) ?? code
+    }
+}
+
+extension DeviceStatus.Command: Decodable {
+    private enum CodingKeys: String, CodingKey { case entry, stdin, files, cwd, tool, risks, persists
+        case entryName = "entry_name", argvDisplay = "argv_display", envKeys = "env_keys"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        entry = try c.decodeIfPresent(String.self, forKey: .entry) ?? ""
+        entryName = try c.decodeIfPresent(String.self, forKey: .entryName) ?? entry
+        argvDisplay = try c.decodeIfPresent([String].self, forKey: .argvDisplay) ?? []
+        envKeys = try c.decodeIfPresent([String].self, forKey: .envKeys) ?? []
+        stdin = (try? c.decodeIfPresent(Bool.self, forKey: .stdin)) ?? false
+        files = try c.decodeIfPresent([String].self, forKey: .files) ?? []
+        cwd = try c.decodeIfPresent(String.self, forKey: .cwd)
+        tool = try c.decodeIfPresent(String.self, forKey: .tool)
+        risks = try c.decodeIfPresent([DeviceStatus.Risk].self, forKey: .risks) ?? []
+        persists = try c.decodeIfPresent(String.self, forKey: .persists)
     }
 }
 

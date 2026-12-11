@@ -1,0 +1,8 @@
+{
+  "id": "fs-e2e-missing",
+  "name": "E2E-Werkzeug, nicht installiert",
+  "binaries": ["fs-e2e-fehlt"],
+  "plugins": ["e2e-bearer"],
+  "env": { "FS_E2E_TOKEN": "{{token}}" },
+  "install": { "brew": "fs-e2e-fehlt", "apt": "fs-e2e-fehlt" }
+}

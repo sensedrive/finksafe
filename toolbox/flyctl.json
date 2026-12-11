@@ -1,0 +1,10 @@
+{
+  "id": "flyctl",
+  "name": "Fly.io (flyctl)",
+  "binaries": ["flyctl", "fly"],
+  "plugins": ["zugang", "bearer-api"],
+  "env": { "FLY_API_TOKEN": "{{token}}" },
+  "install": { "brew": "flyctl" },
+  "examples": [["flyctl", "apps", "list"], ["flyctl", "deploy", "--remote-only"]],
+  "help": "Token über FLY_API_TOKEN. Nicht „flyctl auth login“ verwenden – das speichert den Zugang."
+}

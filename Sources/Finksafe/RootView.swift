@@ -6,6 +6,7 @@ enum SidebarItem: Hashable {
     case grants
     case agentKeys
     case auditLog
+    case toolbox
     case remote
     case sync
 }
@@ -30,6 +31,7 @@ struct RootView: View {
     @State private var search = ""
     @State private var editor: EditorRequest?
     @StateObject private var auditFeed = AuditFeed()
+    @StateObject private var toolboxFeed = ToolboxFeed()
 
     var body: some View {
         NavigationSplitView {
@@ -96,6 +98,8 @@ struct RootView: View {
             AgentKeyListView().navigationTitle("Agentenschlüssel")
         case .auditLog:
             AuditLogView(feed: auditFeed).navigationTitle("Protokoll")
+        case .toolbox:
+            ToolboxListView(feed: toolboxFeed).navigationTitle("Werkzeugkasten")
         case .remote:
             RemoteCredentialListView().navigationTitle("Fernfreigabe")
         case .sync:
@@ -124,6 +128,13 @@ struct RootView: View {
             } else {
                 ContentUnavailableView("Kein Protokolleintrag ausgewählt", systemImage: "list.bullet.rectangle",
                                        description: Text("Wähle links eine Zeile, um alle Angaben zu sehen."))
+            }
+        case .toolbox:
+            if let tool = toolboxFeed.selectedTool {
+                ToolDetailView(tool: tool)
+            } else {
+                ContentUnavailableView("Kein Werkzeug ausgewählt", systemImage: "wrench.and.screwdriver",
+                                       description: Text("Agenten führen damit Befehle aus; Finksafe übergibt die Zugangsdaten."))
             }
         case .remote:
             RemoteSetupView()
@@ -190,6 +201,7 @@ struct SidebarView: View {
                 Label("Freigaben", systemImage: "lock.open").tag(SidebarItem.grants)
                 Label("Agentenschlüssel", systemImage: "key.horizontal").tag(SidebarItem.agentKeys)
                 Label("Protokoll", systemImage: "list.bullet.rectangle").tag(SidebarItem.auditLog)
+                Label("Werkzeugkasten", systemImage: "wrench.and.screwdriver").tag(SidebarItem.toolbox)
                 Label("Fernfreigabe", systemImage: "iphone.radiowaves.left.and.right")
                     .badge(model.status.pendingRequests.count)
                     .tag(SidebarItem.remote)

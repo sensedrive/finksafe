@@ -1,0 +1,10 @@
+{
+  "id": "sentry-cli",
+  "name": "Sentry (sentry-cli)",
+  "binaries": ["sentry-cli"],
+  "plugins": ["zugang", "bearer-api"],
+  "env": { "SENTRY_AUTH_TOKEN": "{{token}}" },
+  "install": { "brew": "getsentry/tools/sentry-cli", "npm": "@sentry/cli" },
+  "examples": [["sentry-cli", "info"], ["sentry-cli", "releases", "list"]],
+  "help": "Token über SENTRY_AUTH_TOKEN; Organisation und Projekt bei Bedarf als env SENTRY_ORG und SENTRY_PROJECT, eigene Instanz als SENTRY_URL."
+}

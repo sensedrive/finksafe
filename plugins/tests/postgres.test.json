@@ -1,0 +1,14 @@
+{
+  "plugin": "postgres",
+  "scenarios": [
+    {
+      "name": "Ohne HTTP: Prüfen und Anfragen werden nicht unterstützt",
+      "entry": { "host": "db.example.com", "user": "app", "password": "FAKE-PG-PASSWORD-0001", "database": "app" },
+      "exchanges": [],
+      "actions": [
+        { "check": "not_supported" },
+        { "request": { "method": "GET", "path": "/" }, "expect_result": "not_supported" }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "id": "docker-registry",
+  "name": "Container-Registry",
+  "description": "Anmeldung an einer Container-Registry für docker login und helm registry login. Keine HTTP-Anfragen.",
+  "fields": [
+    { "key": "registry", "label": "Registry", "type": "text", "required": true, "example": "registry.digitalocean.com", "help": "Ohne https://, z. B. ghcr.io oder registry.example.com:5000" },
+    { "key": "username", "label": "Benutzer", "type": "text", "required": true },
+    { "key": "password", "label": "Passwort oder Token", "type": "secret", "required": true }
+  ]
+}

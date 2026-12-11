@@ -3,8 +3,9 @@ import Foundation
 /// What the app asks the paired Mac. RemoteBackend talks to the broker; DemoBackend (DEBUG) fakes it.
 protocol Backend: Sendable {
     func status() async throws -> DeviceStatus
-    /// Face ID, then approve. Returns the granted minutes.
-    func approve(request: String, reason: String) async throws -> Int
+    /// Face ID, then approve. `remember` (command requests only) is sent as `remember`; nil for access requests.
+    /// Returns the granted minutes (0 for commands).
+    func approve(request: String, remember: Bool?, reason: String) async throws -> Int
     func deny(request: String) async throws
     func lock() async throws
     /// Face ID, then grant without an agent request.
@@ -26,12 +27,13 @@ struct RemoteBackend: Backend {
         try await client.call(device: device, action: .status)
     }
 
-    func approve(request: String, reason: String) async throws -> Int {
-        struct Approved: Decodable { let minutes: Double }
+    func approve(request: String, remember: Bool?, reason: String) async throws -> Int {
+        struct Approved: Decodable { let minutes: Double? }
         let context = try await DeviceKeys.authenticate(reason: reason)
-        let reply: Approved = try await client.call(device: device, action: .approve, params: ["request": .string(request)],
-                                                    context: context)
-        return Int(reply.minutes.rounded())
+        var params: [String: Param] = ["request": .string(request)]
+        if let remember { params["remember"] = .bool(remember) }
+        let reply: Approved = try await client.call(device: device, action: .approve, params: params, context: context)
+        return Int((reply.minutes ?? 0).rounded())
     }
 
     func deny(request: String) async throws {

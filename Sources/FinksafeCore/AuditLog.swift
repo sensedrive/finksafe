@@ -56,7 +56,7 @@ public final class AuditLog: @unchecked Sendable {
     }
 
     /// Newest first. Verifies the whole file on every call.
-    public func page(limit: Int, beforeSeq: Int?, entry: String?, agent: String?) -> Page {
+    public func page(limit: Int, beforeSeq: Int?, entry: String?, agent: String?, actions: Set<String>? = nil) -> Page {
         mutex.withLock {
             let lines = readLines()
             var integrity: Integrity = .ok
@@ -88,6 +88,7 @@ public final class AuditLog: @unchecked Sendable {
                 if let beforeSeq, case .number(let seq)? = record["seq"], Int(seq) >= beforeSeq { return false }
                 if let entry, record["entry"]?["id"] != .string(entry) { return false }
                 if let agent, record["actor"]?["name"] != .string(agent) { return false }
+                if let actions, !actions.contains(record["action"]?.text ?? "") { return false }
                 return true
             }
             return Page(

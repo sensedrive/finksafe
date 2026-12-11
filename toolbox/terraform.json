@@ -1,0 +1,9 @@
+{
+  "id": "terraform",
+  "name": "Terraform / OpenTofu (eigene Variablen)",
+  "binaries": ["terraform", "tofu"],
+  "plugins": [],
+  "install": { "brew": "opentofu" },
+  "examples": [["terraform", "plan", "-input=false"]],
+  "help": "Für Einträge ohne eigenes Terraform-Profil gibst du die Variablen selbst als env an: TF_VAR_<name> = {{feld}}, etwa TF_VAR_api_token = {{token}}. Der Mensch sieht bei der Freigabe, wohin das Geheimnis geht."
+}

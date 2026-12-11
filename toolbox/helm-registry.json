@@ -1,0 +1,14 @@
+{
+  "id": "helm-registry",
+  "name": "Helm-Registry-Anmeldung (helm registry login)",
+  "binaries": ["helm"],
+  "plugins": ["docker-registry"],
+  "stdin": "{{password}}",
+  "when_args": ["registry", "login", "--password-stdin"],
+  "persists": "der Helm-Registry-Konfiguration (~/Library/Preferences/helm/registry/config.json bzw. ~/.config/helm/registry/config.json)",
+  "install": { "brew": "helm", "apt": "helm" },
+  "examples": [
+    ["helm", "registry", "login", "{{registry}}", "--username", "{{username}}", "--password-stdin"]
+  ],
+  "help": "Passwort über stdin (--password-stdin), nur bei „helm registry login“. Helm merkt sich die Anmeldung; danach „helm registry logout {{registry}}“."
+}

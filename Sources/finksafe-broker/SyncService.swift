@@ -15,6 +15,7 @@ let syncPlatform = "macos"
 let syncTriggeringOps: Set<String> = [
     "save_entry", "delete_entry", "passkey_create", "passkey_delete", "create_agent_key", "revoke_agent_key",
     "remote_save", "remote_apns_save", "remote_apns_clear", "remote_device_delete", "remote_device_rename", "remote_disable",
+    "command_forget",
 ]
 
 /// One sync run; logs counts only. Safe to call from any thread.

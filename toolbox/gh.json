@@ -1,0 +1,13 @@
+{
+  "id": "gh",
+  "name": "GitHub CLI (gh)",
+  "binaries": ["gh"],
+  "plugins": ["zugang", "bearer-api"],
+  "env": { "GH_TOKEN": "{{token}}" },
+  "install": { "brew": "gh", "apt": "gh" },
+  "examples": [
+    ["gh", "api", "user"],
+    ["gh", "pr", "list", "--repo", "OWNER/REPO"]
+  ],
+  "help": "Token über GH_TOKEN (fein granulierter oder klassischer Personal Access Token). Nicht „gh auth login“ verwenden – das speichert den Zugang."
+}

@@ -27,6 +27,7 @@ enum DeviceAction: String {
 enum Param: Encodable, Equatable {
     case string(String)
     case int(Int)
+    case bool(Bool)
     case strings([String])
     case null
 
@@ -35,6 +36,7 @@ enum Param: Encodable, Equatable {
         switch self {
         case .string(let value): try container.encode(value)
         case .int(let value): try container.encode(value)
+        case .bool(let value): try container.encode(value)
         case .strings(let value): try container.encode(value)
         case .null: try container.encodeNil()
         }

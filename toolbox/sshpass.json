@@ -1,0 +1,12 @@
+{
+  "id": "sshpass",
+  "name": "SSH mit Passwort (sshpass)",
+  "binaries": ["sshpass"],
+  "plugins": ["ssh"],
+  "env": { "SSHPASS": "{{password}}" },
+  "install": { "brew": "sshpass", "apt": "sshpass" },
+  "examples": [
+    ["sshpass", "-e", "ssh", "-o", "StrictHostKeyChecking=accept-new", "-p", "{{port}}", "{{user}}@{{host}}", "uptime"]
+  ],
+  "help": "Passwort über SSHPASS („sshpass -e“). Meist reicht das Werkzeug ssh: es beantwortet die Passwortabfrage selbst."
+}

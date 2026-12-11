@@ -211,15 +211,30 @@ final class AppModel {
 
     // MARK: actions
 
+    /// Busy key of an approval; command requests approved with „merken“ have their own (spinner on that button).
+    static func approveKey(_ requestID: String, remember: Bool = false) -> String {
+        (remember ? "remember:" : "approve:") + requestID
+    }
+
+    /// Approves with Face ID. For command requests `remember` keeps the command for the entry („Ausführen und merken“).
     @discardableResult
-    func approve(_ request: DeviceStatus.Request) async -> Bool {
-        guard let backend, begin("approve:" + request.id) else { return false }
-        defer { end("approve:" + request.id) }
+    func approve(_ request: DeviceStatus.Request, remember: Bool = false) async -> Bool {
+        let key = Self.approveKey(request.id, remember: remember)
+        guard let backend, !isBusy(Self.approveKey(request.id, remember: !remember)), begin(key) else { return false }
+        defer { end(key) }
         do {
-            let minutes = try await backend.approve(request: request.id,
-                                                    reason: "\(request.agent.name) für \(request.minutes) Min. freigeben")
+            switch request.kind {
+            case .access:
+                let minutes = try await backend.approve(request: request.id, remember: nil,
+                                                        reason: "\(request.agent.name) für \(request.minutes) Min. freigeben")
+                showToast("Freigegeben für \(minutes) Minuten")
+            case .command:
+                let entry = request.command?.entryName ?? request.entries.first?.name ?? "den Eintrag"
+                let reason = remember ? "Befehl für „\(entry)“ ausführen und merken" : "Befehl für „\(entry)“ einmal ausführen"
+                _ = try await backend.approve(request: request.id, remember: remember, reason: reason)
+                showToast(remember ? "Befehl freigegeben und gemerkt" : "Befehl einmal freigegeben")
+            }
             status?.pending.removeAll { $0.id == request.id }
-            showToast("Freigegeben für \(minutes) Minuten")
             await refresh()
             return true
         } catch {

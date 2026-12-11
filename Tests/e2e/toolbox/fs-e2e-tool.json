@@ -1,0 +1,10 @@
+{
+  "id": "fs-e2e-tool",
+  "name": "E2E-Prüfwerkzeug (fs-e2e-tool)",
+  "binaries": ["fs-e2e-tool"],
+  "plugins": ["e2e-bearer"],
+  "env": { "FS_E2E_TOKEN": "{{token}}", "FS_E2E_URL": "{{url}}" },
+  "install": { "brew": "fs-e2e-tool" },
+  "examples": [["fs-e2e-tool", "--label", "{{url}}"]],
+  "help": "Testwerkzeug der e2e-Suite: Token über FS_E2E_TOKEN, gibt nur Länge und SHA-256 aus."
+}

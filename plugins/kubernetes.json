@@ -1,0 +1,15 @@
+{
+  "id": "kubernetes",
+  "name": "Kubernetes-Cluster",
+  "description": "kubeconfig eines Clusters für kubectl und helm. Keine HTTP-Anfragen.",
+  "fields": [
+    {
+      "key": "kubeconfig",
+      "label": "kubeconfig",
+      "type": "secret",
+      "required": true,
+      "multiline": true,
+      "help": "Inhalt der kubeconfig-Datei (YAML)"
+    }
+  ]
+}

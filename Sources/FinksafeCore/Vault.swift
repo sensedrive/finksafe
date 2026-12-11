@@ -12,9 +12,11 @@ public struct VaultEntry: Codable, Sendable, Equatable {
     public var values: [String: String]
     public var passkeys: [String: StoredPasskey]
     public var created: Date
+    /// Commands a human approved with „merken“ (docs/adr/0006); they run without asking while the entry is granted.
+    public var commands: [RememberedCommand]
 
     public init(id: String, name: String, plugin: String, values: [String: String], passkeys: [String: StoredPasskey], created: Date,
-                uid: String = VaultEntry.newUID()) {
+                uid: String = VaultEntry.newUID(), commands: [RememberedCommand] = []) {
         self.id = id
         self.uid = uid
         self.name = name
@@ -22,9 +24,10 @@ public struct VaultEntry: Codable, Sendable, Equatable {
         self.values = values
         self.passkeys = passkeys
         self.created = created
+        self.commands = commands
     }
 
-    private enum CodingKeys: String, CodingKey { case id, uid, name, plugin, values, passkeys, created }
+    private enum CodingKeys: String, CodingKey { case id, uid, name, plugin, values, passkeys, created, commands }
 
     /// Vaults written before sync have no uid; the first sync stores the generated one.
     public init(from decoder: Decoder) throws {
@@ -36,7 +39,23 @@ public struct VaultEntry: Codable, Sendable, Equatable {
         values = try container.decode([String: String].self, forKey: .values)
         passkeys = try container.decode([String: StoredPasskey].self, forKey: .passkeys)
         created = try container.decode(Date.self, forKey: .created)
+        commands = try container.decodeIfPresent([RememberedCommand].self, forKey: .commands) ?? []
     }
+
+    /// Without remembered commands the entry encodes as before, so existing sync records do not change.
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(uid, forKey: .uid)
+        try container.encode(name, forKey: .name)
+        try container.encode(plugin, forKey: .plugin)
+        try container.encode(values, forKey: .values)
+        try container.encode(passkeys, forKey: .passkeys)
+        try container.encode(created, forKey: .created)
+        if !commands.isEmpty { try container.encode(commands, forKey: .commands) }
+    }
+
+    public func command(_ fingerprint: String) -> RememberedCommand? { commands.first { $0.id == fingerprint } }
 
     /// base64url of 12 random bytes.
     public static func newUID() -> String { SecureRandom.token(12) }

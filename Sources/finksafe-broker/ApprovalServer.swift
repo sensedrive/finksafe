@@ -159,6 +159,19 @@ enum ApprovalServer {
     private static func requestPage(_ id: String) -> PageResponse {
         guard let request = desk.request(id) else { return .html(ApprovalPages.message("Diese Anfrage gibt es nicht (mehr)."), status: 404) }
         switch request.state {
+        case .pending where request.isCommand:
+            let command = request.command ?? .null
+            func list(_ key: String) -> [String] { if case .array(let items)? = command[key] { items.map(\.text) } else { [] } }
+            let risks: [String] = if case .array(let items)? = command["risks"] { items.compactMap { $0["text"]?.text } } else { [] }
+            return .html(ApprovalPages.command(
+                id: request.id, agent: agentName(request), verified: request.agent["verified"] == .bool(true),
+                client: request.agent["client"].flatMap { if case .string(let value) = $0 { value } else { nil } },
+                reason: request.reason, entry: command["entry_name"]?.text ?? "?", argv: list("argv_display"),
+                envKeys: list("env_keys"), stdin: command["stdin"] == .bool(true), files: list("files"),
+                cwd: command["cwd"].flatMap { if case .string(let value) = $0 { value } else { nil } },
+                risks: risks, persists: command["persists"].flatMap { if case .string(let value) = $0 { value } else { nil } },
+                expiresIn: Int(max(0, request.expiresAt - SystemContinuousClock().now()))
+            ))
         case .pending:
             let entries = vault.snapshot().entries
             let items = request.entries.map { id -> (String, String) in
@@ -209,7 +222,7 @@ enum ApprovalServer {
                 guard let index = data.remote?.credentials.firstIndex(where: { $0.id == verified.id }) else { return }
                 data.remote?.credentials[index].signCount = verified.signCount
             }
-            switch approveRequest(id, by: .passkey(name), started: started) {
+            switch approveRequest(id, by: .passkey(name), remember: credential["remember"] == .bool(true), started: started) {
             case .success(let request): return .json(["status": .string("approved"), "minutes": .number(Double(minutes(request)))])
             case .failure(let problem): return .error(problem.code, status: 409)
             }

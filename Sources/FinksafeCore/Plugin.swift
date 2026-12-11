@@ -15,6 +15,8 @@ public struct PluginField: Sendable, Equatable {
     public let defaultValue: String?
     public let example: String?
     public let help: String?
+    /// Multi-line value (private key, kubeconfig): the apps show a text area instead of a single line.
+    public let multiline: Bool
 }
 
 public struct PluginStep: Sendable {
@@ -43,6 +45,7 @@ public struct Plugin: Sendable {
     public let name: String
     public let description: String
     public let fields: [PluginField]
+    /// Empty for plugins without HTTP (credentials only for commands, docs/adr/0006): no routes, no check.
     public let base: String
     public let allow: [String]
     public let sessionTTL: Double?
@@ -58,15 +61,19 @@ public struct Plugin: Sendable {
 
     public func field(_ key: String) -> PluginField? { fields.first { $0.key == key } }
 
+    public var hasHTTP: Bool { !base.isEmpty }
+
     public var summary: [String: Any] {
         [
             "id": id, "name": name, "description": description,
+            "base": hasHTTP ? base : NSNull(), "http": hasHTTP,
             "has_check": check != nil || !login.isEmpty,
             "passkey_registration": !passkeyRegistration.isEmpty,
             "fields": fields.map { field -> [String: Any] in
                 [
                     "key": field.key, "label": field.label, "type": field.type.rawValue, "required": field.required,
                     "default": field.defaultValue ?? NSNull(), "example": field.example ?? NSNull(), "help": field.help ?? NSNull(),
+                    "multiline": field.multiline,
                 ]
             },
         ]
@@ -133,10 +140,13 @@ public enum PluginLoader {
             guard let type = FieldType(rawValue: try string(object, "type") ?? "") else { throw fail("field \(key): unknown type") }
             var required = false
             if case .bool(let value)? = object["required"] { required = value }
+            var multiline = false
+            if case .bool(let value)? = object["multiline"] { multiline = value }
+            if multiline, type != .text, type != .secret { throw fail("field \(key): multiline only for text or secret") }
             return PluginField(
                 key: key, label: try string(object, "label", required: false) ?? key, type: type, required: required,
                 defaultValue: try string(object, "default", required: false), example: try string(object, "example", required: false),
-                help: try string(object, "help", required: false)
+                help: try string(object, "help", required: false), multiline: multiline
             )
         }
         guard Set(fields.map(\.key)).count == fields.count else { throw fail("duplicate field keys") }
@@ -212,10 +222,19 @@ public enum PluginLoader {
             if case .number(let value)? = session["ttl"] { ttl = value }
             expiresAt = try string(session, "expires_at", required: false)
         }
-        guard case .array(let allowValues)? = root["allow"], !allowValues.isEmpty else { throw fail("missing \"allow\" (paths the agent may reach)") }
-        let allow: [String] = try allowValues.map {
-            guard case .string(let glob) = $0, glob.hasPrefix("/") else { throw fail("allow entries must be paths starting with /") }
-            return glob
+        let base = try string(root, "base", required: false) ?? ""
+        var allow: [String] = []
+        if base.isEmpty {
+            // Credentials for commands only: nothing that would talk HTTP.
+            for key in ["allow", "login", "auth", "check", "session", "passkey_registration"] where root[key] != nil {
+                throw fail("\"\(key)\" needs \"base\" (plugin without HTTP)")
+            }
+        } else {
+            guard case .array(let allowValues)? = root["allow"], !allowValues.isEmpty else { throw fail("missing \"allow\" (paths the agent may reach)") }
+            allow = try allowValues.map {
+                guard case .string(let glob) = $0, glob.hasPrefix("/") else { throw fail("allow entries must be paths starting with /") }
+                return glob
+            }
         }
         var redactKeys: [String] = []
         if let value = root["redact_keys"] {
@@ -228,7 +247,7 @@ public enum PluginLoader {
 
         let plugin = Plugin(
             id: id, name: try string(root, "name") ?? id, description: try string(root, "description", required: false) ?? "",
-            fields: fields, base: try string(root, "base") ?? "", allow: allow,
+            fields: fields, base: base, allow: allow,
             sessionTTL: ttl, sessionExpiresAt: expiresAt, login: try steps("login"),
             authHeaders: try strings(auth["headers"], "auth.headers"), authQuery: try strings(auth["query"], "auth.query"),
             authCookies: cookies, check: check, passkeyRegistration: try steps("passkey_registration"), redactKeys: redactKeys

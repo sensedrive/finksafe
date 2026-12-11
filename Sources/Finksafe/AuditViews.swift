@@ -7,6 +7,10 @@ final class AuditFeed: ObservableObject {
     struct Filter: Hashable {
         var agent: String?
         var entry: String?
+        /// Only `exec` and `command_*` records („Befehle“).
+        var commands = false
+
+        var actions: [String]? { commands ? auditCommandActions : nil }
     }
 
     static let pageSize = 200
@@ -36,7 +40,9 @@ final class AuditFeed: ObservableObject {
 
     var visibleRecords: [AuditRecord] {
         let query = search.trimmingCharacters(in: .whitespaces)
-        return query.isEmpty ? records : records.filter { $0.matches(query) }
+        // The broker filters by action too; this keeps the view right while an older broker ignores `actions`.
+        let shown = filter.commands ? records.filter { auditCommandActions.contains($0.action) } : records
+        return query.isEmpty ? shown : shown.filter { $0.matches(query) }
     }
 
     var selectedRecord: AuditRecord? {
@@ -47,7 +53,8 @@ final class AuditFeed: ObservableObject {
     /// Fetches the newest page and prepends what is new.
     func refresh(_ model: AppModel) async {
         let filter = filter
-        guard let page = await model.auditLog(limit: Self.pageSize, entry: filter.entry, agent: filter.agent) else {
+        guard let page = await model.auditLog(limit: Self.pageSize, entry: filter.entry, agent: filter.agent,
+                                              actions: filter.actions) else {
             if !Task.isCancelled, !loaded { failed = true }
             return
         }
@@ -77,7 +84,8 @@ final class AuditFeed: ObservableObject {
         loadingMore = true
         defer { loadingMore = false }
         let filter = filter
-        guard let page = await model.auditLog(limit: Self.pageSize, beforeSeq: oldest, entry: filter.entry, agent: filter.agent),
+        guard let page = await model.auditLog(limit: Self.pageSize, beforeSeq: oldest, entry: filter.entry, agent: filter.agent,
+                                              actions: filter.actions),
               filter == self.filter else { return }
         apply(page)
         let current = records.last?.seq ?? oldest
@@ -136,6 +144,11 @@ struct AuditLogView: View {
         .overlay { emptyState }
         .toolbar {
             ToolbarItemGroup {
+                Picker("Aktionen", selection: $feed.filter.commands) {
+                    Text("Alle Aktionen").tag(false)
+                    Text("Befehle").tag(true)
+                }
+                .help("Nur ausgeführte, gemerkte und vergessene Befehle zeigen")
                 Picker("Agent", selection: $feed.filter.agent) {
                     Text("Alle Agenten").tag(String?.none)
                     ForEach(agentChoices, id: \.self) { Text($0).tag(String?.some($0)) }

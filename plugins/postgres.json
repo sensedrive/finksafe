@@ -1,0 +1,13 @@
+{
+  "id": "postgres",
+  "name": "PostgreSQL",
+  "description": "Zugang zu einer PostgreSQL-Datenbank für Befehle (psql, pg_dump …). Keine HTTP-Anfragen.",
+  "fields": [
+    { "key": "host", "label": "Host", "type": "text", "required": true, "example": "db.example.com" },
+    { "key": "port", "label": "Port", "type": "text", "default": "5432" },
+    { "key": "user", "label": "Benutzer", "type": "text", "required": true, "example": "app" },
+    { "key": "password", "label": "Passwort", "type": "secret", "required": true },
+    { "key": "database", "label": "Datenbank", "type": "text", "example": "app_production" },
+    { "key": "sslmode", "label": "SSL-Modus", "type": "text", "default": "prefer", "help": "disable, allow, prefer, require, verify-ca oder verify-full" }
+  ]
+}

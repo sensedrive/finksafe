@@ -102,12 +102,14 @@ for name in finksafe-broker finksafe-cli; do
 done
 
 # --- files
-install -d -m 0755 "$bin" "$share/plugins" "$share/mcp"
+install -d -m 0755 "$bin" "$share/plugins" "$share/toolbox" "$share/mcp"
 install -m 0755 "$bin_dir/finksafe-broker" "$bin_dir/finksafe-cli" "$bin/"
 rm -f "$share"/plugins/*.json
 install -m 0644 "$repo"/plugins/*.json "$share/plugins/"
+rm -f "$share"/toolbox/*.json
+install -m 0644 "$repo"/toolbox/*.json "$share/toolbox/"
 install -m 0644 "$repo/mcp/finksafe-mcp.mjs" "$share/mcp/"
-echo "✓ $bin/finksafe-broker, $bin/finksafe-cli, Plugins und MCP-Server in $share"
+echo "✓ $bin/finksafe-broker, $bin/finksafe-cli, Plugins, Werkzeugkasten und MCP-Server in $share"
 
 # --- users
 getent group finksafe-admin >/dev/null || groupadd --system finksafe-admin

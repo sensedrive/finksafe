@@ -1,0 +1,11 @@
+{
+  "id": "aws",
+  "name": "AWS-Zugangsschlüssel",
+  "description": "Access Key eines IAM-Benutzers oder einer Rolle für die AWS CLI und andere Werkzeuge. Keine HTTP-Anfragen.",
+  "fields": [
+    { "key": "access_key_id", "label": "Access Key ID", "type": "text", "required": true, "example": "AKIA…" },
+    { "key": "secret_access_key", "label": "Secret Access Key", "type": "secret", "required": true },
+    { "key": "session_token", "label": "Session Token", "type": "secret", "help": "Nur für temporäre Zugänge" },
+    { "key": "region", "label": "Region", "type": "text", "default": "eu-central-1" }
+  ]
+}

@@ -1,7 +1,7 @@
 // Finksafe gateway: the only container with a route out of the agent network.
-//  :47123  relays one broker request (list_entries, check_login, request, unlock, lock, request_access),
-//          rebuilt from its known fields only, and returns exactly one JSON reply line.
-//          Anything else is dropped.
+//  :47123  relays one broker request (list_entries, check_login, request, unlock, lock, request_access, exec,
+//          toolbox), rebuilt from its known fields only, and returns exactly one JSON reply line.
+//          Anything else is dropped; an exec request with out-of-range fields is answered invalid_request.
 //  :3128   HTTPS CONNECT proxy, port 443 only, to hosts in FINKSAFE_EGRESS_ALLOW (exact match).
 // The agent container never reaches the Mac (keychain, test service, loopback) directly.
 import http from 'node:http';
@@ -17,6 +17,35 @@ const MAX_REQUEST_BYTES = 8 * 1024 * 1024;
 const MAX_REPLY_BYTES = 16 * 1024 * 1024;
 const UNAVAILABLE = '{"status":"unavailable"}';
 const TIMEOUT_MS = 90000;
+const INVALID = Symbol('invalid');
+const MAX_ARGV = 200;
+const MAX_ENV = 50;
+const MAX_FILES = 20;
+const MAX_INPUT_BYTES = 1024 * 1024;
+const MAX_ARGUMENT_BYTES = 8 * 1024;
+const MAX_TEMPLATE_BYTES = 64 * 1024;
+
+/** exec fields with the broker's types and bounds (UTF-8 bytes); INVALID if one does not fit. null counts as absent. */
+function execRequest(request, agent) {
+  const bytes = (value) => Buffer.byteLength(value, 'utf8');
+  const absent = (value) => value === undefined || value === null;
+  const string = (value, limit) => absent(value) || (typeof value === 'string' && bytes(value) <= limit);
+  const integer = (value, min, max) => absent(value) || (Number.isInteger(value) && value >= min && value <= max);
+  const map = (value, limit) =>
+    absent(value) ||
+    (typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length <= limit &&
+      Object.entries(value).every(([key, item]) => bytes(key) >= 1 && bytes(key) <= 128 && typeof item === 'string' && bytes(item) <= MAX_TEMPLATE_BYTES));
+  const { entry, tool, argv, env, stdin, files, cwd, input, timeout_seconds, reason, wait_seconds, request_id } = request;
+  const valid =
+    (typeof entry === 'string' ? entry.length > 0 && bytes(entry) <= 200 : absent(entry) && typeof request_id === 'string') &&
+    (absent(argv) ? typeof request_id === 'string' : Array.isArray(argv) && argv.length > 0 && argv.length <= MAX_ARGV &&
+      argv.every((item) => typeof item === 'string' && bytes(item) <= MAX_ARGUMENT_BYTES)) &&
+    string(tool, 64) && map(env, MAX_ENV) && map(files, MAX_FILES) && string(stdin, MAX_TEMPLATE_BYTES) && string(cwd, 4096) &&
+    string(input, MAX_INPUT_BYTES) && integer(timeout_seconds, 1, 600) && integer(wait_seconds, 0, 120) &&
+    string(reason, 2000) && string(request_id, 200);
+  if (!valid) return INVALID;
+  return { op: 'exec', entry, tool, argv, env, stdin, files, cwd, input, timeout_seconds, reason, wait_seconds, request_id, agent };
+}
 
 /** Rebuilds a broker request from its known fields; null if it is not one. */
 function normalize(line) {
@@ -37,6 +66,7 @@ function normalize(line) {
   switch (request?.op) {
     case 'list_entries':
     case 'lock':
+    case 'toolbox':
       return { op: request.op, agent };
     case 'check_login':
       return { op: 'check_login', entry: request.entry, agent };
@@ -50,13 +80,21 @@ function normalize(line) {
       const { entries, minutes, reason, request_id, wait_seconds } = request;
       return { op: 'request_access', entries, minutes, reason, request_id, wait_seconds, agent };
     }
+    case 'exec':
+      return execRequest(request, agent);
     default:
       return null;
   }
 }
 
-/** request_access waits up to wait_seconds (≤ 120) for the human; everything else answers quickly. */
+/** request_access waits up to wait_seconds (≤ 120) for the human; exec also waits, then runs up to timeout_seconds
+ *  (absent: the longest the broker may take); everything else answers quickly. */
 function timeoutFor(request) {
+  if (request.op === 'exec') {
+    const wait = request.wait_seconds ?? 120;
+    const run = request.timeout_seconds ?? 120;
+    return Math.max(TIMEOUT_MS, (wait + run) * 1000 + 20000);
+  }
   if (request.op !== 'request_access') return TIMEOUT_MS;
   const wait = Number.isFinite(request.wait_seconds) ? Math.min(Math.max(request.wait_seconds, 0), 120) : 60;
   return Math.max(TIMEOUT_MS, wait * 1000 + 20000);
@@ -87,6 +125,10 @@ net
       client.off('data', onRequest);
       const text = Buffer.concat(chunks).toString('utf8');
       const request = normalize(text.slice(0, text.indexOf('\n')));
+      if (request === INVALID) {
+        log('rejected exec request with out-of-range fields');
+        return client.end('{"status":"invalid_request"}\n');
+      }
       if (!request) {
         log('dropped malformed broker request');
         return client.destroy();

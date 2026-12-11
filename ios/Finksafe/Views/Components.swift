@@ -126,6 +126,9 @@ struct ActivityRow: View {
         case "totp_code": "OTP-Code angezeigt"
         case "copy_secret": "Geheimnis kopiert"
         case "reload_vault": "Tresor freigegeben"
+        case "exec": "Befehl ausgeführt"
+        case "command_remember": "Befehl gemerkt"
+        case "command_forget": "Befehl vergessen"
         default: action
         }
     }
@@ -139,6 +142,8 @@ struct ActivityRow: View {
         case "request_expired": "clock.badge.xmark"
         case "remote_pair", "remote_device_delete": "iphone"
         case "request": "arrow.up.right"
+        case "exec": "terminal.fill"
+        case "command_remember", "command_forget": "terminal"
         default: "circle.fill"
         }
     }

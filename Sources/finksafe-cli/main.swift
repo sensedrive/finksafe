@@ -1,6 +1,7 @@
-// finksafe-cli: sets up the Fernfreigabe from a terminal (e.g. over SSH) when nobody is at the Mac for Touch ID.
-// Talks to the running broker (request channel); every change needs the macOS login password.
-// Linux: talks to the broker's admin socket (Unix group finksafe-admin) and also manages entries, keys and approvals.
+// finksafe-cli: commands through Finksafe for agents (run, toolbox – request channel like the MCP server), and for the
+// human: remembered commands, audit log, Fernfreigabe and sync from a terminal (e.g. over SSH, nobody at the Mac).
+// macOS: changes and logs need the macOS login password (remote_admin). Linux: talks to the broker's admin socket
+// (Unix group finksafe-admin) and also manages entries, keys and approvals.
 #if canImport(CoreImage)
 import CoreImage
 #endif
@@ -12,9 +13,17 @@ setvbuf(stdout, nil, _IOLBF, 0)
 let usage = linuxUsage
 #else
 let usage = """
-finksafe-cli – Fernfreigabe per Terminal einrichten (z. B. per SSH, wenn niemand für Touch ID am Mac ist).
-Finksafe muss laufen. Jede Änderung fragt nach deinem macOS-Anmeldepasswort; nach 3 Fehlversuchen ist das bis zum
-nächsten Start der App gesperrt. Gib das Passwort nur in einem eigenen Terminal ein, nie in einer Agentensitzung.
+finksafe-cli – Finksafe im Terminal: Befehle für Agenten, gemerkte Befehle und Protokoll, Fernfreigabe einrichten
+(z. B. per SSH, wenn niemand für Touch ID am Mac ist), Synchronisation. Finksafe muss laufen.
+Verwaltung (alles außer run, toolbox, remote status, sync status) fragt nach deinem macOS-Anmeldepasswort; nach 3
+Fehlversuchen ist das bis zum nächsten Start der App gesperrt. Gib das Passwort nur in einem eigenen Terminal ein, nie
+in einer Agentensitzung.
+
+\(commandsUsage)
+
+  finksafe-cli commands <eintrag>           gemerkte Befehle eines Eintrags (laufen ohne Rückfrage)
+  finksafe-cli commands forget <eintrag> <id>    gemerkten Befehl vergessen – danach fragt Finksafe wieder
+  finksafe-cli log [--commands] [--limit N] Protokoll (--commands: nur Befehle; Standard 50 Einträge)
 
   finksafe-cli remote status
   finksafe-cli remote setup [--host <mac>.ts.net] [--port 47124] [--ntfy-server URL] [--ntfy-topic THEMA]
@@ -35,7 +44,9 @@ nächsten Start der App gesperrt. Gib das Passwort nur in einem eigenen Terminal
   finksafe-cli sync now | leave
 
   --password-stdin   Passwort (und ggf. ntfy-Token) zeilenweise von stdin statt vom Terminal
-  FINKSAFE_BROKER    host:port des Brokers (Standard 127.0.0.1:47123)
+  FINKSAFE_BROKER    host:port des Brokers (Standard 127.0.0.1:47123; Agentenlaufzeit gateway:47123)
+  FINKSAFE_AGENT_KEY Agentenschlüssel (run/toolbox): Name im Protokoll bestätigt; gibt Einträge für gemerkte Befehle frei
+  FINKSAFE_AGENT_NAME  Name im Protokoll ohne Schlüssel (nicht bestätigt)
 """
 #endif
 
@@ -45,7 +56,12 @@ func fail(_ message: String, code: Int32 = 1) -> Never {
 }
 
 var arguments = Array(CommandLine.arguments.dropFirst())
+/// Everything after the first `--`: the command of `finksafe-cli run`, never read as options.
+let commandArgv: [String]? = arguments.firstIndex(of: "--").map { Array(arguments[($0 + 1)...]) }
+if let dash = arguments.firstIndex(of: "--") { arguments.removeSubrange(dash...) }
 if arguments.isEmpty || arguments.contains("--help") || arguments.contains("-h") { print(usage); exit(0) }
+/// Agent commands have their own options (run --stdin) and never take a password.
+let agentCommand = ["run", "toolbox"].contains(arguments[0])
 
 func flag(_ name: String) -> Bool {
     guard let index = arguments.firstIndex(of: name) else { return false }
@@ -62,56 +78,17 @@ func value(_ name: String) -> String? {
 }
 
 #if os(Linux)
-let passwordFromStdin = [flag("--password-stdin"), flag("--stdin")].contains(true)
+let passwordFromStdin = agentCommand ? false : [flag("--password-stdin"), flag("--stdin")].contains(true)
 #else
-let passwordFromStdin = flag("--password-stdin")
+let passwordFromStdin = agentCommand ? false : flag("--password-stdin")
 #endif
 
 #if !os(Linux)
 // MARK: broker
 
-func brokerAddress() -> (String, UInt16) {
-    let text = ProcessInfo.processInfo.environment["FINKSAFE_BROKER"] ?? "127.0.0.1:47123"
-    guard let colon = text.lastIndex(of: ":"), let port = UInt16(text[text.index(after: colon)...]) else {
-        fail("FINKSAFE_BROKER muss host:port sein", code: 64)
-    }
-    return (String(text[..<colon]), port)
-}
-
-/// One JSON line out, one back.
+/// Request channel as the human at this terminal (remote_admin, status queries).
 func call(_ message: [String: Any], timeout: Int = 60) -> [String: Any] {
-    var object = message
-    object["agent"] = ["client": "finksafe-cli", "name": "finksafe-cli (Terminal)", "pid": Int(getpid())]
-    guard var data = try? JSONSerialization.data(withJSONObject: object) else { fail("interner Fehler") }
-    data.append(0x0A)
-
-    let (host, port) = brokerAddress()
-    var hints = addrinfo(ai_flags: 0, ai_family: AF_UNSPEC, ai_socktype: SOCK_STREAM, ai_protocol: 0,
-                         ai_addrlen: 0, ai_canonname: nil, ai_addr: nil, ai_next: nil)
-    var info: UnsafeMutablePointer<addrinfo>?
-    guard getaddrinfo(host, String(port), &hints, &info) == 0, let first = info else { fail("Broker-Adresse \(host) unbekannt") }
-    defer { freeaddrinfo(info) }
-    let socket = Darwin.socket(first.pointee.ai_family, first.pointee.ai_socktype, first.pointee.ai_protocol)
-    guard socket >= 0 else { fail("Socket fehlgeschlagen") }
-    defer { close(socket) }
-    var wait = timeval(tv_sec: timeout, tv_usec: 0)
-    setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &wait, socklen_t(MemoryLayout<timeval>.size))
-    guard connect(socket, first.pointee.ai_addr, first.pointee.ai_addrlen) == 0 else {
-        fail("Finksafe läuft nicht (kein Broker auf \(host):\(port)). App starten: open -a Finksafe")
-    }
-    let sent = data.withUnsafeBytes { send(socket, $0.baseAddress, $0.count, 0) }
-    guard sent == data.count else { fail("Senden fehlgeschlagen") }
-
-    var reply = Data()
-    var buffer = [UInt8](repeating: 0, count: 65536)
-    while !reply.contains(0x0A) {
-        let count = recv(socket, &buffer, buffer.count, 0)
-        guard count > 0 else { break }
-        reply.append(contentsOf: buffer[0..<count])
-    }
-    guard let line = reply.split(separator: 0x0A).first,
-          let answer = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any] else { fail("keine Antwort vom Broker") }
-    return answer
+    brokerRequest(message, agent: ["client": "finksafe-cli", "name": "finksafe-cli (Terminal)", "pid": Int(getpid())], timeout: timeout)
 }
 
 // MARK: input
@@ -144,7 +121,8 @@ func admin(_ action: String, _ params: [String: Any] = [:], timeout: Int = 60) -
     var request = params
     request["op"] = "remote_admin"
     request["action"] = action
-    request["password"] = loginPassword()
+    // Read-only queries (nothing secret) need no password; the broker exempts the same set.
+    if !["command_list", "audit"].contains(action) { request["password"] = loginPassword() }
     let answer = call(request, timeout: timeout)
     switch answer["status"] as? String {
     case "ok": return answer
@@ -182,6 +160,9 @@ func message(for code: String, detail: String?) -> String {
     case "unknown_member": "Unbekanntes Gerät – die id zeigt finksafe-cli sync status."
     case "io_failed": "Der Sync-Ordner ist nicht les- oder schreibbar."
     case "unknown_device": "Unbekanntes Gerät – die id zeigt finksafe-cli remote status."
+    case "unknown_entry": "Unbekannter Eintrag – Name oder id wie in der App."
+    case "unknown_command": "Unbekannter Befehl – die id zeigt finksafe-cli commands <eintrag>."
+    case "invalid_request": "Ungültige Anfrage – ist Finksafe aktuell?"
     default: "Fehler: \(code)"
     }
 }
@@ -271,6 +252,17 @@ func syncSummary(_ sync: [String: Any]?) {
     }
     if let error = sync["last_error"] as? String { print("  Letzter Fehler: \(error)") }
     if let last = sync["last_sync"] as? String { print("  Letzter Abgleich: \(last)") }
+}
+
+if let first = arguments.first, ["run", "toolbox", "commands", "log"].contains(first) {
+    arguments.removeFirst()
+    switch first {
+    case "run": runCommand()
+    case "toolbox": toolboxCommand()
+    case "commands": commandsCommand()
+    default: logCommand()
+    }
+    exit(0)
 }
 
 if arguments.first == "sync" {

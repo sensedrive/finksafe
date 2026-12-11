@@ -108,7 +108,7 @@ enum DeviceAPI {
 
         case "approve":
             guard let id = text("request") else { return .error("invalid_request") }
-            switch approveRequest(id, by: approver, started: started) {
+            switch approveRequest(id, by: approver, remember: params["remember"] == .bool(true), started: started) {
             case .success(let request): return .json(["status": .string("approved"), "minutes": .number(Double(minutes(request)))])
             case .failure(let problem): return .error(problem.code, status: 409)
             }
@@ -186,6 +186,7 @@ enum DeviceAPI {
                     ])
                 }),
                 "minutes": .number(Double(minutes(request))), "reason": .string(request.reason),
+                "kind": .string(request.isCommand ? "command" : "access"), "command": request.command ?? .null,
                 "expires_in": .number(max(0, (request.expiresAt - now).rounded(.up))),
             ])
         }

@@ -1,0 +1,13 @@
+{
+  "id": "redis-cli",
+  "name": "Redis (redis-cli)",
+  "binaries": ["redis-cli"],
+  "plugins": ["zugang"],
+  "env": { "REDISCLI_AUTH": "{{password}}" },
+  "install": { "brew": "redis", "apt": "redis-tools" },
+  "examples": [
+    ["redis-cli", "-u", "{{url}}", "ping"],
+    ["redis-cli", "-u", "{{url}}", "--user", "{{user}}", "info", "server"]
+  ],
+  "help": "Adresse des Eintrags als redis://host:6379 (ohne Passwort), Passwort über REDISCLI_AUTH. Mit ACL-Benutzer zusätzlich --user {{user}}."
+}

@@ -90,6 +90,27 @@ struct EntryEditorView: View {
             switch field.kind {
             case .text, .url:
                 TextField(title, text: textBinding(field.key), prompt: Text(field.example ?? field.defaultValue ?? ""))
+            case .secret where field.multiline:
+                Text(title)
+                PlainTextEditor(text: secretBinding(field.key))
+                    .frame(height: 96)
+                    .overlay(alignment: .topLeading) {
+                        if (secrets[field.key] ?? "").isEmpty {
+                            Text(secretPrompt(field).isEmpty ? "einfügen oder aus Datei laden" : secretPrompt(field))
+                                .font(.callout)
+                                .foregroundStyle(.tertiary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 4)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Color.secondary.opacity(0.3)))
+                HStack {
+                    Button("Aus Datei laden …") { importSecretFile(into: field.key, label: field.label) }
+                        .controlSize(.small)
+                    Spacer()
+                }
+                removeControl(field)
             case .secret:
                 SecureField(title, text: secretBinding(field.key), prompt: Text(secretPrompt(field)))
                 removeControl(field)
@@ -245,6 +266,67 @@ struct EntryEditorView: View {
             error = nil
         } else {
             error = "Im Bild wurde kein otpauth://-QR-Code gefunden."
+        }
+    }
+
+    /// Reads a key or config file (≤ 64 KiB, UTF-8) into the multi-line secret; it is only kept until saved.
+    private func importSecretFile(into key: String, label: String) {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = false
+        panel.showsHiddenFiles = true
+        panel.message = "Datei für „\(label)“ wählen"
+        panel.prompt = "Laden"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let data = try? Data(contentsOf: url), data.count <= 65_536, let text = String(data: data, encoding: .utf8) else {
+            error = "„\(url.lastPathComponent)“ ist keine lesbare Textdatei (höchstens 64 KB)."
+            return
+        }
+        secrets[key] = text
+        cleared.remove(key)
+        error = nil
+    }
+}
+
+/// Monospaced multi-line text without smart quotes, dashes or other substitutions (keys and configs must stay exact).
+struct PlainTextEditor: NSViewRepresentable {
+    @Binding var text: String
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSTextView.scrollableTextView()
+        guard let view = scroll.documentView as? NSTextView else { return scroll }
+        view.isRichText = false
+        view.allowsUndo = true
+        view.font = .monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+        view.isAutomaticQuoteSubstitutionEnabled = false
+        view.isAutomaticDashSubstitutionEnabled = false
+        view.isAutomaticTextReplacementEnabled = false
+        view.isAutomaticSpellingCorrectionEnabled = false
+        view.isContinuousSpellCheckingEnabled = false
+        view.isGrammarCheckingEnabled = false
+        view.isAutomaticLinkDetectionEnabled = false
+        view.isAutomaticDataDetectionEnabled = false
+        view.textContainerInset = NSSize(width: 2, height: 4)
+        view.drawsBackground = false
+        view.delegate = context.coordinator
+        view.string = text
+        scroll.drawsBackground = false
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        guard let view = scroll.documentView as? NSTextView, view.string != text else { return }
+        view.string = text
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(text: $text) }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        let text: Binding<String>
+        init(text: Binding<String>) { self.text = text }
+
+        func textDidChange(_ notification: Notification) {
+            guard let view = notification.object as? NSTextView else { return }
+            text.wrappedValue = view.string
         }
     }
 }

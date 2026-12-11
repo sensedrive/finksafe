@@ -18,12 +18,18 @@ public final class ApprovalDesk: @unchecked Sendable {
     public struct Request: Sendable, Equatable {
         public let id: String
         public let entries: [String]   // sorted, unique, non-empty
-        public let seconds: Double     // 60...3600
+        public let seconds: Double     // 60...3600; 0 for command requests
         public let reason: String      // ≤200 chars, control chars removed
         public let agent: JSON
         public let createdAt: Double
         public let expiresAt: Double
         public internal(set) var state: State
+        /// Command requests (ADR 0006): what will run, for display; nil for access requests.
+        public let command: JSON?
+        /// Set on approval of a command request: keep the command on the entry.
+        public internal(set) var remember = false
+
+        public var isCommand: Bool { command != nil }
     }
 
     private struct Enrollment {
@@ -56,6 +62,16 @@ public final class ApprovalDesk: @unchecked Sendable {
     public func open(entries: [String], seconds: Double, reason: String, agent: JSON) -> Request? {
         let ids = Array(Set(entries)).sorted()
         guard !ids.isEmpty, !ids.contains(""), (60...3_600).contains(seconds) else { return nil }
+        return insert(entries: ids, seconds: seconds, reason: reason, agent: agent, command: nil)
+    }
+
+    /// Command request for one entry; nil when `maxPending` pending requests exist.
+    public func openCommand(entry: String, command: JSON, reason: String, agent: JSON) -> Request? {
+        guard !entry.isEmpty else { return nil }
+        return insert(entries: [entry], seconds: 0, reason: reason, agent: agent, command: command)
+    }
+
+    private func insert(entries ids: [String], seconds: Double, reason: String, agent: JSON, command: JSON?) -> Request? {
         let cleaned = String(String.UnicodeScalarView(reason.unicodeScalars.filter { $0.properties.generalCategory != .control }))
         let text = String(cleaned.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
         return mutex.withLock {
@@ -64,7 +80,7 @@ public final class ApprovalDesk: @unchecked Sendable {
             guard requests.values.filter({ $0.state == .pending }).count < Self.maxPending else { return nil }
             let request = Request(
                 id: SecureRandom.token(), entries: ids, seconds: seconds, reason: text, agent: agent,
-                createdAt: now, expiresAt: now + Self.requestLifetime, state: .pending
+                createdAt: now, expiresAt: now + Self.requestLifetime, state: .pending, command: command
             )
             requests[request.id] = request
             order.append(request.id)
@@ -108,13 +124,15 @@ public final class ApprovalDesk: @unchecked Sendable {
     }
 
     /// pending → approved/denied. Returns the updated request, nil if not pending (already resolved or expired).
-    public func resolve(_ id: String, as state: State) -> Request? {
+    /// `remember` only matters for command requests.
+    public func resolve(_ id: String, as state: State, remember: Bool = false) -> Request? {
         guard state == .approved || state == .denied else { return nil }
         return mutex.withLock {
             let now = clock.now()
             expireLocked(now: now)
             guard var request = requests[id], request.state == .pending else { return nil }
             request.state = state
+            request.remember = state == .approved && remember && request.isCommand
             requests[id] = request
             endedAt[id] = now
             challenges[id] = nil

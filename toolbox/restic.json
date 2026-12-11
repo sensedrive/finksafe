@@ -1,0 +1,13 @@
+{
+  "id": "restic",
+  "name": "Backups mit restic",
+  "binaries": ["restic"],
+  "plugins": ["zugang"],
+  "env": { "RESTIC_REPOSITORY": "{{url}}", "RESTIC_PASSWORD": "{{password}}" },
+  "install": { "brew": "restic", "apt": "restic" },
+  "examples": [
+    ["restic", "snapshots"],
+    ["restic", "backup", "/srv/app"]
+  ],
+  "help": "Adresse des Eintrags als Repository (RESTIC_REPOSITORY, z. B. sftp:user@host:/backup oder s3:…), Repository-Passwort über RESTIC_PASSWORD. Zugänge des Speichers (etwa AWS_ACCESS_KEY_ID) gehören in einen eigenen Eintrag."
+}
