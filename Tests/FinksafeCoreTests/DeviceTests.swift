@@ -128,28 +128,39 @@ final class APNsTests: XCTestCase {
 }
 
 final class RemoteDeviceSettingsTests: XCTestCase {
-    private func settings(topic: String) -> RemoteSettings {
-        RemoteSettings(host: "mac.tail1234.ts.net", port: 47124, ntfyServer: RemoteSettings.defaultNtfyServer,
-                       ntfyTopic: topic, ntfyToken: nil, credentials: [])
+    private func settings() -> RemoteSettings {
+        RemoteSettings(host: "mac.tail1234.ts.net", port: 47124, credentials: [])
     }
 
-    func testEmptyNtfyTopicIsOff() {
-        XCTAssertNil(settings(topic: "").validationError())
-        XCTAssertNil(settings(topic: "finksafe-abcdefgh").validationError())
-        XCTAssertEqual(settings(topic: "short").validationError(), "invalid_ntfy_topic")
-        XCTAssertEqual(settings(topic: " ").validationError(), "invalid_ntfy_topic")
+    func testValidationChecksHostAndPortOnly() {
+        XCTAssertNil(settings().validationError())
+        var bad = settings()
+        bad.port = 0
+        XCTAssertEqual(bad.validationError(), "invalid_port")
+        bad = settings()
+        bad.host = "mac"
+        XCTAssertEqual(bad.validationError(), "invalid_host")
     }
 
-    func testOldJSONDecodesAndNewRoundTrips() throws {
-        let old = #"{"version":1,"entries":[],"agentKeys":[],"remote":{"host":"mac.ts.net","port":47124,"ntfyServer":"https://ntfy.sh","ntfyTopic":"finksafe-abcdefgh","credentials":[]}}"#
+    /// Vaults written before #19 carry ntfyServer, ntfyTopic and ntfyToken: they load, and the next save drops them (ADR 0011).
+    func testOldVaultWithNtfyLoadsAndDropsItOnSave() throws {
+        let old = #"{"version":1,"entries":[],"agentKeys":[],"remote":{"host":"mac.ts.net","port":47124,"ntfyServer":"https://ntfy.sh","ntfyTopic":"finksafe-abcdefgh","ntfyToken":"tk_old","credentials":[]}}"#
         let decoded = try JSONDecoder.vault.decode(VaultData.self, from: Data(old.utf8))
+        XCTAssertEqual(decoded.remote, RemoteSettings(host: "mac.ts.net", port: 47124, credentials: []))
         XCTAssertEqual(decoded.remote?.devices, [])
         XCTAssertNil(decoded.remote?.apns)
-        XCTAssertNil(decoded.remote?.ntfyToken)
-        XCTAssertEqual(decoded.remote?.ntfyTopic, "finksafe-abcdefgh")
 
+        let saved = try JSONEncoder.vault.encode(decoded)
+        let text = String(decoding: saved, as: UTF8.self)
+        for key in ["ntfyServer", "ntfyTopic", "ntfyToken", "tk_old", "finksafe-abcdefgh"] {
+            XCTAssertFalse(text.contains(key), key)
+        }
+        XCTAssertEqual(try JSONDecoder.vault.decode(VaultData.self, from: saved), decoded)
+    }
+
+    func testNewSettingsRoundTrip() throws {
         var data = VaultData()
-        var remote = settings(topic: "")
+        var remote = settings()
         remote.devices = [RemoteDevice(id: RemoteDevice.newID(), name: "iPhone 17 Pro", deviceKey: "AAAA", approvalKey: "BBBB",
                                        apnsToken: String(repeating: "ab", count: 32), apnsEnvironment: "sandbox",
                                        created: Date(timeIntervalSince1970: 1_800_000_000),

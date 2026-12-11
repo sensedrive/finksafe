@@ -26,8 +26,7 @@ in einer Agentensitzung.
   finksafe-cli log [--commands] [--limit N] Protokoll (--commands: nur Befehle; Standard 50 Einträge)
 
   finksafe-cli remote status
-  finksafe-cli remote setup [--host <mac>.ts.net] [--port 47124] [--ntfy-server URL] [--ntfy-topic THEMA]
-                            [--ntfy-token | --clear-ntfy-token] [--no-serve]
+  finksafe-cli remote setup [--host <mac>.ts.net] [--port 47124] [--no-serve]
   finksafe-cli remote enroll                Link + QR-Code, um einen Passkey anzulegen (10 Minuten, einmal)
   finksafe-cli remote test-push
   finksafe-cli remote delete-passkey <id>
@@ -45,7 +44,7 @@ in einer Agentensitzung.
 
   finksafe-cli notaus                       Not-Aus: Zustand und Instanzen (ohne Passwort); auslösen und aufheben in der App
 
-  --password-stdin   Passwort (und ggf. ntfy-Token) zeilenweise von stdin statt vom Terminal
+  --password-stdin   Passwort zeilenweise von stdin statt vom Terminal
   FINKSAFE_BROKER    host:port des Brokers (Standard 127.0.0.1:47123; Agentenlaufzeit gateway:47123)
   FINKSAFE_AGENT_KEY Agentenschlüssel (run/toolbox): Name im Protokoll bestätigt; gibt Einträge für gemerkte Befehle frei
   FINKSAFE_AGENT_NAME  Name im Protokoll ohne Schlüssel (nicht bestätigt)
@@ -145,8 +144,6 @@ func message(for code: String, detail: String?) -> String {
     return switch code {
     case "invalid_host": "Ungültige Adresse – erwartet z. B. mein-mac.tail1234.ts.net (--host)."
     case "invalid_port": "Ungültiger Port."
-    case "invalid_ntfy_server": "Ungültiger ntfy-Server (https://…, http nur für localhost)."
-    case "invalid_ntfy_topic": "Ungültiges ntfy-Thema (8–64 Zeichen: A–Z, a–z, 0–9, _ und -)."
     case "not_configured": "Fernfreigabe ist nicht eingerichtet – zuerst: finksafe-cli remote setup"
     case "push_failed": "Push fehlgeschlagen\(detail.map { " (\($0))" } ?? "")."
     case "vault_unreadable": "Tresor nicht lesbar – am Mac „Tresor freigeben …“."
@@ -388,28 +385,20 @@ case "status":
     if answer["admin_blocked"] as? Bool == true { print("  Terminal-Verwaltung gesperrt (3 falsche Passwörter) – App neu starten") }
 
 case "setup":
-    var params: [String: Any] = [:]
-    let host = value("--host") ?? tailscaleHost()
-    guard let host else { fail("Tailscale-Adresse nicht gefunden – --host <mac>.ts.net angeben", code: 64) }
-    params["host"] = host
+    let hostOption = value("--host")
     let port = value("--port").map { Int($0) ?? -1 } ?? 47124
-    params["port"] = port
-    if let server = value("--ntfy-server") { params["ntfy_server"] = server }
-    if let topic = value("--ntfy-topic") { params["ntfy_topic"] = topic }
-    let wantsToken = flag("--ntfy-token")
-    if flag("--clear-ntfy-token") { params["ntfy_token"] = NSNull() }
     let skipServe = flag("--no-serve")
     guard arguments.isEmpty else { fail("unbekannte Option: \(arguments[0])", code: 64) }
+    guard let host = hostOption ?? tailscaleHost() else { fail("Tailscale-Adresse nicht gefunden – --host <mac>.ts.net angeben", code: 64) }
+    let params: [String: Any] = ["host": host, "port": port]
 
     #if os(Linux)
-    if wantsToken { params["ntfy_token"] = secret("ntfy-Zugangstoken: ") }
     let answer = admin("setup", params)
     #else
     var request = params
     request["op"] = "remote_admin"
     request["action"] = "setup"
     request["password"] = loginPassword()
-    if wantsToken { request["ntfy_token"] = secret("ntfy-Zugangstoken: ") }
     let answer = call(request)
     guard answer["status"] as? String == "ok" else {
         switch answer["status"] as? String {
@@ -423,8 +412,7 @@ case "setup":
     #endif
     print("✓ Fernfreigabe gesichert")
     print("  Freigabeseite: \(answer["origin"] as? String ?? "?")")
-    print("  ntfy: \(answer["ntfy_server"] as? String ?? "?")  Thema: \(answer["ntfy_topic"] as? String ?? "?")")
-    print("        → in der ntfy-App auf dem iPhone dieses Thema abonnieren")
+    if (answer["paired_devices"] as? Int ?? 0) == 0 { print("  Noch kein iPhone gekoppelt – als Nächstes: finksafe-cli remote pair") }
     if (answer["passkeys"] as? Int ?? 0) == 0 { print("  Noch kein Passkey – als Nächstes: finksafe-cli remote enroll") }
 
     if !skipServe {

@@ -88,7 +88,7 @@ struct IPhoneAppSections: View {
 
     private var devicesSection: some View {
         Section {
-            Text("Die Finksafe-App bekommt Anfragen per Push direkt von Apple – ohne ntfy – und du gibst sie mit Face ID in der App frei, auch direkt aus der Mitteilung. Ablehnen und Sperren gehen ohne Face ID. Die App erreicht den Mac über dein Tailnet.")
+            Text("Die Finksafe-App bekommt Anfragen per Push direkt von Apple und du gibst sie mit Face ID in der App frei, auch direkt aus der Mitteilung. Ablehnen und Sperren gehen ohne Face ID. Die App erreicht den Mac über dein Tailnet.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -100,11 +100,10 @@ struct IPhoneAppSections: View {
                     .disabled(pairing || !model.brokerRunning)
                 if pairing { ProgressView().controlSize(.small) }
                 Spacer()
-                if remote.apns != nil, !remote.devices.isEmpty {
-                    if testing { ProgressView().controlSize(.small) }
-                    Button("Testnachricht senden") { Task { await testPush() } }
-                        .disabled(testing || !model.brokerRunning)
-                }
+                // Always offered: without Apple push the broker answers "Apple-Push nicht eingerichtet".
+                if testing { ProgressView().controlSize(.small) }
+                Button("Testnachricht senden") { Task { await testPush() } }
+                    .disabled(testing || !model.brokerRunning)
             }
             if remote.apns == nil {
                 Text("Ohne Apple-Push-Einstellungen (unten) kommen keine Push-Nachrichten an; die App zeigt Anfragen dann erst beim Öffnen.")

@@ -270,20 +270,10 @@ final class AppModel: ObservableObject {
 
     // MARK: Fernfreigabe
 
-    enum TokenChange {
-        case keep, clear, set(String)
-    }
-
     /// Touch ID, then `remote_save`. Changing the host drops the passkeys (they are bound to it).
-    func saveRemote(host: String, port: Int, ntfyServer: String, ntfyTopic: String, ntfyToken: TokenChange) async -> Bool {
+    func saveRemote(host: String, port: Int) async -> Bool {
         guard await authenticate("Einstellungen der Fernfreigabe sichern") else { return false }
-        var params: [String: Any] = ["host": host, "port": port, "ntfy_server": ntfyServer, "ntfy_topic": ntfyTopic]
-        switch ntfyToken {
-        case .keep: break
-        case .clear: params["ntfy_token"] = NSNull()
-        case .set(let token): params["ntfy_token"] = token
-        }
-        return report(await call("remote_save", params), success: "Fernfreigabe gesichert.")
+        return report(await call("remote_save", ["host": host, "port": port]), success: "Fernfreigabe gesichert.")
     }
 
     func disableRemote() async {

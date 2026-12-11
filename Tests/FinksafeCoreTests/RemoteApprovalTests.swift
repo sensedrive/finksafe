@@ -338,9 +338,8 @@ final class ApprovalDeskTests: XCTestCase {
 }
 
 final class RemoteSettingsTests: XCTestCase {
-    private func settings(host: String = rpID, port: Int = 47124, server: String = RemoteSettings.defaultNtfyServer,
-                          topic: String = "finksafe-abcdefgh") -> RemoteSettings {
-        RemoteSettings(host: host, port: port, ntfyServer: server, ntfyTopic: topic, ntfyToken: nil, credentials: [])
+    private func settings(host: String = rpID, port: Int = 47124) -> RemoteSettings {
+        RemoteSettings(host: host, port: port, credentials: [])
     }
 
     func testValidation() {
@@ -353,35 +352,18 @@ final class RemoteSettingsTests: XCTestCase {
         XCTAssertEqual(settings(port: 0).validationError(), "invalid_port")
         XCTAssertEqual(settings(port: 65_536).validationError(), "invalid_port")
         XCTAssertNil(settings(port: 443).validationError())
-        for server in ["http://127.0.0.1:8080", "http://localhost:9", "https://ntfy.example.com/base"] {
-            XCTAssertNil(settings(server: server).validationError(), server)
-        }
-        for server in ["http://ntfy.sh", "ftp://ntfy.sh", "ntfy.sh", "", "https://", "https://u:p@ntfy.sh", "https://ntfy.sh?x=1"] {
-            XCTAssertEqual(settings(server: server).validationError(), "invalid_ntfy_server", server)
-        }
-        for topic in ["short", String(repeating: "a", count: 65), "with space1", "umlaut-ä-123", "a/b-cdefgh"] {
-            XCTAssertEqual(settings(topic: topic).validationError(), "invalid_ntfy_topic", topic)
-        }
-        XCTAssertNil(settings(topic: String(repeating: "A_-9", count: 16)).validationError())
     }
 
-    func testOriginRandomTopicAndVaultCompatibility() throws {
+    func testOriginAndVaultCompatibility() throws {
         XCTAssertEqual(settings().origin, origin)
         XCTAssertEqual(settings().rpID, rpID)
         XCTAssertEqual(settings(port: 443).origin, "https://\(rpID)")
-
-        let topic = RemoteSettings.randomTopic()
-        XCTAssertTrue(topic.hasPrefix("finksafe-"))
-        XCTAssertEqual(topic.count, 31)
-        XCTAssertNil(settings(topic: topic).validationError())
-        XCTAssertNotEqual(topic, RemoteSettings.randomTopic())
 
         let old = try JSONDecoder.vault.decode(VaultData.self, from: Data(#"{"version":1,"entries":[],"agentKeys":[]}"#.utf8))
         XCTAssertNil(old.remote)
 
         var data = VaultData()
         var remote = settings()
-        remote.ntfyToken = "tk_secret"
         remote.credentials = [RemoteCredential(id: "abc", publicKey: "AAAA", name: "iPhone", signCount: 3,
                                                created: Date(timeIntervalSince1970: 1_800_000_000))]
         data.remote = remote

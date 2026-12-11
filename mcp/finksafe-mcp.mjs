@@ -7,7 +7,7 @@
 //   lock          end all grants
 //   (Not-Aus: unlock, request_access, request, check_login and finksafe_exec answer emergency_stop with a sentence, as an error;
 //    list_entries keeps answering with emergency_stop: true)
-//   request_access ask the human for entries: ntfy push, approval with Face ID on the iPhone or Touch ID at the Mac
+//   request_access ask the human for entries: Apple push to the Finksafe app, approval with Face ID on the iPhone or Touch ID at the Mac
 //   finksafe_toolbox  command-line tools Finksafe can run with an entry (installed?, fitting entries, examples)
 //   finksafe_exec     run a command with an entry's secret injected (env/stdin/temp file, never argv); every new
 //                     command is confirmed by the human; exit code + scrubbed output come back

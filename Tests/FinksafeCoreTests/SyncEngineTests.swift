@@ -47,8 +47,8 @@ final class SyncEngineTests: XCTestCase {
                    created: Date(timeIntervalSince1970: created))
     }
 
-    private func remote(topic: String) -> RemoteSettings {
-        RemoteSettings(host: "mac.ts.net", port: 47124, ntfyServer: "https://ntfy.sh", ntfyTopic: topic, ntfyToken: nil, credentials: [])
+    private func remote() -> RemoteSettings {
+        RemoteSettings(host: "mac.ts.net", port: 47124, credentials: [])
     }
 
     private func iPhone() -> RemoteDevice {
@@ -80,14 +80,13 @@ final class SyncEngineTests: XCTestCase {
     }
 
     func testThreeDevicesPropagateEverything() throws {
-        var remoteA = remote(topic: "finksafe-topic-a")
+        var remoteA = remote()
         let phone = iPhone()
         remoteA.devices = [phone]
         remoteA.apns = APNsSettings(teamID: "VFXBBQ3LQC", keyID: "ABC123DEFG", privateKey: "pem")
-        remoteA.ntfyToken = "tk_secret"
         let a = try device(remote: remoteA, entries: [entry("github", name: "GitHub", password: "pw-a")])
         let agentKey = try a.vault.createAgentKey(name: "Claude", entries: ["github"]).record
-        let b = try device(remote: remote(topic: "finksafe-topic-b"))
+        let b = try device(remote: remote())
         let c = try device()
         try group(a, b, c)
         try syncAll([a, b, c])
@@ -99,8 +98,6 @@ final class SyncEngineTests: XCTestCase {
         // B had Fernfreigabe already: the synced settings replace its own instead of being deleted.
         XCTAssertEqual(b.data.remote?.devices.map(\.id), [phone.id])
         XCTAssertEqual(b.data.remote?.apns, remoteA.apns)
-        XCTAssertEqual(b.data.remote?.ntfyTopic, "finksafe-topic-a")
-        XCTAssertEqual(b.data.remote?.ntfyToken, "tk_secret")
         XCTAssertEqual(b.data.remote?.host, "mac.ts.net")
         // C has no Fernfreigabe: keeps the records, deletes nothing.
         XCTAssertNil(c.data.remote)
@@ -109,10 +106,9 @@ final class SyncEngineTests: XCTestCase {
         XCTAssertNotNil(a.data.remote?.apns)
 
         // C sets up Fernfreigabe later and takes the synced devices.
-        try c.vault.mutate { $0.remote = self.remote(topic: "finksafe-topic-c") }
+        try c.vault.mutate { $0.remote = self.remote() }
         try syncAll([c, a, b])
         XCTAssertEqual(c.data.remote?.devices.map(\.id), [phone.id])
-        XCTAssertEqual(c.data.remote?.ntfyTopic, "finksafe-topic-a")
         XCTAssertEqual(a.data.remote?.devices.map(\.id), [phone.id])
 
         // A new device paired on B reaches A.
@@ -133,6 +129,44 @@ final class SyncEngineTests: XCTestCase {
 
         // Nothing changed: no rewrite.
         XCTAssertFalse(try a.sync().written)
+    }
+
+    /// Versions before #19 publish their ntfy settings as a record of the kind "ntfy" (ADR 0011).
+    func testOldDevicesNtfyRecordIsPassedOnButNotApplied() throws {
+        let old = try device(remote: remote(), entries: [entry("github", name: "GitHub", password: "v1")])
+        let new = try device(remote: remote())
+        try group(old, new)
+        try syncAll([old, new])
+        let before = new.data.remote
+
+        // The older version writes its ntfy settings into its device file.
+        let record = SyncRecord(kind: "ntfy", key: "ntfy", rev: (old.data.sync?.clock ?? 0) + 1, by: old.id, deleted: false,
+                                data: .object(["server": .string("https://ntfy.sh"), "topic": .string("finksafe-abcdefgh"),
+                                               "token": .string("tk_old")]))
+        try old.vault.mutate { data in
+            data.sync?.records[record.id] = record
+            data.sync?.clock = record.rev
+        }
+        XCTAssertTrue(try old.sync().written)
+
+        let report = try new.sync()
+        XCTAssertEqual(report.unreadable, [])
+        XCTAssertNil(new.engine.status().lastError)
+        // Not applied: the Fernfreigabe is unchanged.
+        XCTAssertEqual(new.data.remote, before)
+        // No tombstone, passed on unchanged in the new device's own file.
+        XCTAssertEqual(new.data.sync?.records[record.id], record)
+        let state = try XCTUnwrap(new.data.sync)
+        let own = SyncFolder.readDocument(new.id, in: folder, keys: SyncEngine.vaultKeys(state))
+        XCTAssertEqual(own?.records.first { $0.id == record.id }, record)
+
+        // Still the same after more rounds; ordinary changes keep flowing.
+        try new.edit("github", password: "v2")
+        try syncAll([new, old, new])
+        XCTAssertEqual(old.entry("github")?.values["password"], "v2")
+        XCTAssertEqual(new.data.sync?.records[record.id], record)
+        XCTAssertEqual(old.data.sync?.records[record.id], record)
+        XCTAssertEqual(new.data.remote, before)
     }
 
     func testEditsDeletionsAndConflicts() throws {

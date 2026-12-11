@@ -28,7 +28,7 @@ public struct SyncState: Codable, Sendable, Equatable {
     public var revoked: [String]
     public var lastSync: Date?
     public var lastError: String?
-    /// Whether devices/apns/ntfy were merged into the Fernfreigabe settings already. Until then a newly set up
+    /// Whether paired iPhones and Apple push were merged into the Fernfreigabe settings already. Until then a newly set up
     /// Fernfreigabe takes the synced records instead of deleting them.
     public var remoteSynced: Bool
 
@@ -422,7 +422,9 @@ public final class SyncEngine: @unchecked Sendable {
         var id: String { kind + "/" + key }
     }
 
-    private static let remoteKinds: Set<String> = ["remote_device", "apns", "ntfy"]
+    /// Records of the kind "ntfy" from versions before #19 are an unknown kind here: passed on unchanged,
+    /// not applied, never tombstoned (ADR 0011).
+    private static let remoteKinds: Set<String> = ["remote_device", "apns"]
 
     /// Local changes → records, merge with the other documents, apply winners, slug renames → records.
     static func reconcile(_ input: VaultData, state: SyncState, remote: [[SyncRecord]]) -> Reconciled {
@@ -434,7 +436,7 @@ public final class SyncEngine: @unchecked Sendable {
         var records = state.records
         var clock = max(state.clock, records.values.map(\.rev).max() ?? 0)
         let local = project(data)
-        // First merge into a Fernfreigabe: synced devices/apns/ntfy win over the local ones; only new ones are changes.
+        // First merge into a Fernfreigabe: synced devices/apns win over the local ones; only new ones are changes.
         let known = remoteFirst ? Set(records.keys).union(remote.joined().map(\.id)) : []
 
         // Local changes since the last run.
@@ -529,10 +531,6 @@ public final class SyncEngine: @unchecked Sendable {
             if let apns = remote.apns, let json = json(apns) {
                 items.append(Item(kind: "apns", key: "apns", data: json, label: "APNs"))
             }
-            items.append(Item(kind: "ntfy", key: "ntfy", data: .object([
-                "server": .string(remote.ntfyServer), "topic": .string(remote.ntfyTopic),
-                "token": remote.ntfyToken.map(JSON.string) ?? .null,
-            ]), label: "ntfy"))
         }
         return Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     }
@@ -571,12 +569,6 @@ public final class SyncEngine: @unchecked Sendable {
         if let record = records.first(where: { $0.kind == "apns" }) {
             if record.deleted { remote.apns = nil } else if let apns: APNsSettings = decode(record.data) { remote.apns = apns }
         }
-        if let record = records.first(where: { $0.kind == "ntfy" }), !record.deleted,
-           case .string(let server)? = record.data?["server"], case .string(let topic)? = record.data?["topic"] {
-            remote.ntfyServer = server
-            remote.ntfyTopic = topic
-            if case .string(let token)? = record.data?["token"] { remote.ntfyToken = token } else { remote.ntfyToken = nil }
-        }
         data.remote = remote
     }
 
@@ -605,7 +597,6 @@ public final class SyncEngine: @unchecked Sendable {
         case "agent_key": (decode(record.data) as StoredAgentKey?) != nil
         case "remote_device": (decode(record.data) as RemoteDevice?) != nil
         case "apns": (decode(record.data) as APNsSettings?) != nil
-        case "ntfy": record.data?["topic"] != nil
         case EmergencyStop.kind: (decode(record.data) as EmergencyStop?) != nil
         default: false
         }
