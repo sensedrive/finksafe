@@ -14,16 +14,7 @@ struct HomeView: View {
                 if let status = model.status {
                     list(status)
                 } else if let error = model.connectionError {
-                    ContentUnavailableView {
-                        Label("Mac nicht erreichbar", systemImage: "wifi.exclamationmark")
-                    } description: {
-                        Text(error)
-                    } actions: {
-                        Button("Erneut versuchen") { Task { await model.refresh() } }
-                        if model.deviceUnknown {
-                            Button("Neu koppeln", role: .destructive) { model.forget() }
-                        }
-                    }
+                    unreachable(error)
                 } else {
                     ProgressView("Verbinde mit dem Mac …")
                 }
@@ -62,8 +53,39 @@ struct HomeView: View {
         #endif
     }
 
+    /// „Mac nicht erreichbar“ with the Not-Aus on top: it then goes directly to the other instances.
+    private func unreachable(_ error: String) -> some View {
+        List {
+            EmergencySection()
+            Section {
+                ContentUnavailableView {
+                    Label("Mac nicht erreichbar", systemImage: "wifi.exclamationmark")
+                } description: {
+                    Text(error)
+                } actions: {
+                    // Bordered: in a list row, plain buttons would all fire on one tap.
+                    Button("Erneut versuchen") { Task { await model.refresh() } }
+                        .buttonStyle(.bordered)
+                    if model.deviceUnknown {
+                        Button("Neu koppeln", role: .destructive) { model.forget() }
+                            .buttonStyle(.bordered)
+                    }
+                }
+                .listRowBackground(Color.clear)
+            } footer: {
+                if !model.deviceUnknown {
+                    Text(EmergencyText.unreachableHint(model.knownInstances))
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .refreshable { await model.refresh() }
+    }
+
     private func list(_ status: DeviceStatus) -> some View {
         List {
+            EmergencySection()
+
             Section {
                 if status.pending.isEmpty {
                     Label("Keine offenen Anfragen", systemImage: "checkmark.shield")
@@ -186,7 +208,7 @@ struct HomeView: View {
     }
 
     #if DEBUG
-    /// `-demoScreen request|command|grant|settings` for screenshots.
+    /// `-demoScreen request|command|grant|settings|notaus` for screenshots (`notaus`: set up by DemoBackend).
     private func openDemoScreen() {
         guard model.isDemo, let screen = UserDefaults.standard.string(forKey: "demoScreen") else { return }
         switch screen {

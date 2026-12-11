@@ -92,13 +92,15 @@ struct DeviceStatus: Equatable {
     var grants: [Grant]
     var entries: [Entry]
     var activity: [Activity]
+    /// Not-Aus of the Verbund; nil from a broker without it.
+    var notaus: EmergencyState? = nil
 }
 
 // Lenient decoding: the broker is a separate release; missing optional fields must not break the app.
 // Kept in extensions so the memberwise initializers stay available (demo data).
 
 extension DeviceStatus: Decodable {
-    private enum CodingKeys: String, CodingKey { case mac, device, pending, grants, entries, activity }
+    private enum CodingKeys: String, CodingKey { case mac, device, pending, grants, entries, activity, notaus }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -108,6 +110,7 @@ extension DeviceStatus: Decodable {
         grants = try c.decodeIfPresent([Grant].self, forKey: .grants) ?? []
         entries = try c.decodeIfPresent([Entry].self, forKey: .entries) ?? []
         activity = try c.decodeIfPresent([Activity].self, forKey: .activity) ?? []
+        notaus = try? c.decodeIfPresent(EmergencyState.self, forKey: .notaus)
     }
 }
 

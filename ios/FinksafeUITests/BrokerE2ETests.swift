@@ -1,8 +1,8 @@
 import XCTest
 
 /// Runs against a live e2e broker, like a user would: pairs, approves a request in the app, then denies and approves
-/// requests from their push notifications. Driven from the host, which starts the broker, opens the requests, sends
-/// the simulated pushes and matches Face ID (`xcrun simctl spawn booted notifyutil -p com.apple.BiometricKit_Sim.pearl.match`):
+/// requests from their push notifications, then triggers the Not-Aus and lifts it with Face ID. Driven from the host,
+/// which starts the broker, opens the requests, sends the simulated pushes and matches Face ID (`xcrun simctl spawn booted notifyutil -p com.apple.BiometricKit_Sim.pearl.match`):
 /// `TEST_RUNNER_FINKSAFE_PAIR_URL='finksafe://pair?…' TEST_RUNNER_FINKSAFE_E2E_DIR=/tmp/dir xcodebuild test …`
 /// The test asks for a push by writing `<dir>/push-wanted` (content: deny|approve); the host removes it once pushed.
 final class BrokerE2ETests: XCTestCase {
@@ -72,6 +72,45 @@ final class BrokerE2ETests: XCTestCase {
         wait(for: [closed], timeout: 60)
         sleep(1)
         shot("e2e-8-approved-from-notification")
+    }
+
+    func test3EmergencyStopAndLift() throws {
+        guard env["FINKSAFE_PAIR_URL"] != nil else {
+            throw XCTSkip("FINKSAFE_PAIR_URL fehlt: läuft nur gegen einen e2e-Broker")
+        }
+        let app = XCUIApplication()
+        app.launch()
+        let connected = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Verbunden mit'")).firstMatch
+        XCTAssertTrue(connected.waitForExistence(timeout: 20), "nicht gekoppelt")
+
+        // Trigger: confirmation dialog, no Face ID.
+        let button = app.buttons["notaus"]
+        XCTAssertTrue(button.waitForExistence(timeout: 10), "Knopf „Not-Aus“ fehlt")
+        shot("e2e-9-notaus-button")
+        button.tap()
+        let confirm = app.buttons["Not-Aus auslösen"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5), "Bestätigung fehlt")
+        shot("e2e-10-notaus-confirm")
+        confirm.tap()
+
+        let card = app.staticTexts["Not-Aus aktiv"]
+        XCTAssertTrue(card.waitForExistence(timeout: 20), "Karte „Not-Aus aktiv“ fehlt")
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'seit '")).firstMatch.exists,
+                      "Zeit und Gerät fehlen")
+        XCTAssertFalse(button.exists)
+        sleep(1)
+        shot("e2e-11-notaus-active")
+
+        // Lift: Face ID right away (the host matches it), no dialog in between.
+        let lift = app.buttons["notaus-aufheben"]
+        XCTAssertTrue(lift.exists, "„Aufheben“ fehlt")
+        lift.tap()
+        let gone = expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: card)
+        allowSystemPrompts(for: 2)
+        wait(for: [gone], timeout: 60)
+        XCTAssertTrue(button.waitForExistence(timeout: 10), "Knopf „Not-Aus“ nicht zurück")
+        sleep(1)
+        shot("e2e-12-notaus-lifted")
     }
 
     /// Asks the host for a push, waits for the banner and long-presses it to show the actions.

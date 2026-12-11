@@ -11,13 +11,15 @@ enum APIError: Error, Equatable {
 
 /// Device API calls; the key follows from the action.
 enum DeviceAction: String {
-    case status, approve, deny, lock, grant, unpair
+    case status, approve, deny, lock, grant, unpair, notaus
+    case notausLift = "notaus_lift"
     case updateToken = "update_token"
 
-    /// Actions that open access need the approval key (Face ID); everything else the device key.
+    /// Actions that open access, and lifting the Not-Aus, need the approval key (Face ID); everything else the device
+    /// key (triggering the Not-Aus too).
     var key: KeyRole {
         switch self {
-        case .approve, .grant: .approval
+        case .approve, .grant, .notausLift: .approval
         default: .device
         }
     }
@@ -49,6 +51,8 @@ struct APIClient: Sendable {
     static let pairPrefix = "finksafe-pair-v1\n"
 
     let origin: URL
+    /// Per request; nil = the session's 15 seconds. The Not-Aus uses less so the fallback starts soon.
+    var timeout: TimeInterval? = nil
 
     private static let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
@@ -89,6 +93,7 @@ struct APIClient: Sendable {
     private func post<Reply: Decodable>(_ path: String, body: Data, signature: String? = nil) async throws -> Reply {
         var request = URLRequest(url: origin.appending(path: path))
         request.httpMethod = "POST"
+        if let timeout { request.timeoutInterval = timeout }
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if let signature { request.setValue(signature, forHTTPHeaderField: "X-Finksafe-Signature") }
         request.httpBody = body

@@ -1,7 +1,7 @@
 #if DEBUG
 import Foundation
 
-/// Sample Mac for screenshots and UI work: launch with `-demo YES` (optionally `-demoScreen request|command|grant|settings`).
+/// Sample Mac for screenshots and UI work: launch with `-demo YES` (optionally `-demoScreen request|command|grant|settings|notaus`).
 actor DemoBackend: Backend {
     static let pairing = Pairing(origin: URL(string: "https://macbook-pro-von-martin.tail2ee974.ts.net:47124")!,
                                  deviceID: "demo", name: "iPhone 17 Pro", mac: "macbook-pro-von-martin.tail2ee974.ts.net",
@@ -9,12 +9,19 @@ actor DemoBackend: Backend {
 
     private var base: DeviceStatus
     private var deadlines: [String: Date] = [:]
+    private var emergency = EmergencyState(active: false, time: nil, deviceName: "", via: "", instances: [])
 
     init() {
         let start = Date()
         base = try! JSONDecoder().decode(DeviceStatus.self, from: Data(Self.sample.utf8))
         for request in base.pending { deadlines[request.id] = start.addingTimeInterval(request.expiresIn) }
         for grant in base.grants { deadlines[grant.id] = start.addingTimeInterval(grant.remaining) }
+        emergency.instances = Self.instances(confirmed: false, at: start)
+        if UserDefaults.standard.string(forKey: "demoScreen") == "notaus" {
+            emergency = Self.emergency(active: true, at: start)
+            base.grants = []
+            base.pending = []
+        }
     }
 
     func status() async throws -> DeviceStatus {
@@ -40,6 +47,7 @@ actor DemoBackend: Backend {
             entry.granted = entry.remaining != nil
             return entry
         }
+        status.notaus = emergency
         return status
     }
 
@@ -79,6 +87,50 @@ actor DemoBackend: Backend {
     func updateToken(_ token: String?) async throws {}
 
     func unpair() async throws {}
+
+    func triggerEmergency(at origin: URL?) async throws -> EmergencyState {
+        try await Task.sleep(for: .milliseconds(400))
+        if !emergency.active {
+            setEmergency(active: true)
+            log("notaus", detail: "ausgelöst laut iPhone 17 Pro über iPhone", result: "triggered")
+        }
+        return emergency
+    }
+
+    func liftEmergency(at origin: URL?, reason: String) async throws -> EmergencyState {
+        try await Task.sleep(for: .milliseconds(500))
+        if emergency.active {
+            setEmergency(active: false)
+            log("notaus_lift", detail: "aufgehoben laut iPhone 17 Pro über iPhone", result: "lifted")
+        }
+        return emergency
+    }
+
+    /// Active: everything ends like on a real broker; `nas` has not taken it over yet.
+    private func setEmergency(active: Bool) {
+        emergency = Self.emergency(active: active, at: Date())
+        if active {
+            base.grants = []
+            base.pending = []
+        }
+    }
+
+    private static func emergency(active: Bool, at time: Date) -> EmergencyState {
+        EmergencyState(active: active, time: time, deviceName: "iPhone 17 Pro", via: "iphone",
+                       instances: instances(confirmed: true, at: time))
+    }
+
+    private static func instances(confirmed: Bool, at time: Date) -> [EmergencyState.Instance] {
+        [
+            EmergencyState.Instance(id: "m", name: "MacBook Pro von Martin", platform: "macos", isSelf: true, confirmed: confirmed,
+                                    confirmedAt: confirmed ? time : nil, lastSeen: time, origin: pairing.origin),
+            EmergencyState.Instance(id: "b", name: "build-01", platform: "linux", isSelf: false, confirmed: confirmed,
+                                    confirmedAt: confirmed ? time : nil, lastSeen: time,
+                                    origin: URL(string: "https://build-01.tail2ee974.ts.net:47124")),
+            EmergencyState.Instance(id: "n", name: "nas", platform: "linux", isSelf: false, confirmed: false, confirmedAt: nil,
+                                    lastSeen: time.addingTimeInterval(-34 * 60), origin: nil),
+        ]
+    }
 
     private func addGrant(entries: [String], minutes: Int, source: String) {
         let id = UUID().uuidString

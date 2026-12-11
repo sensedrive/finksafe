@@ -129,6 +129,8 @@ struct ActivityRow: View {
         case "exec": "Befehl ausgeführt"
         case "command_remember": "Befehl gemerkt"
         case "command_forget": "Befehl vergessen"
+        case "notaus": "Not-Aus"
+        case "notaus_lift": "Not-Aus aufgehoben"
         default: action
         }
     }
@@ -144,6 +146,8 @@ struct ActivityRow: View {
         case "request": "arrow.up.right"
         case "exec": "terminal.fill"
         case "command_remember", "command_forget": "terminal"
+        case "notaus": "exclamationmark.octagon.fill"
+        case "notaus_lift": "checkmark.shield.fill"
         default: "circle.fill"
         }
     }
@@ -155,8 +159,8 @@ struct ActivityRow: View {
             return (200..<300).contains(code) ? .green : (400..<500).contains(code) ? .red : nil
         }
         switch result {
-        case "ok", "success", "unlocked", "approved": return .green
-        case "denied": return .red
+        case "ok", "success", "unlocked", "approved", "lifted": return .green
+        case "denied", "triggered", "emergency_stop": return .red
         case "locked", "expired", "pending": return .orange
         default: return result.hasPrefix("invalid") ? .red : nil
         }

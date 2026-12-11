@@ -65,7 +65,7 @@ final class DesignRectoTests: XCTestCase {
     func testFramesPointAtTheirPage() throws {
         let pages = recto.appendingPathComponent("pages")
         let expected: [String: Set<String>] = [
-            "notaus-iphone": ["bestaetigen", "aktiv", "aufheben", "aufheben-face-id", "mac-nicht-erreichbar", "ohne-kopplung"],
+            "notaus-iphone": ["bestaetigen", "aktiv", "aufheben-face-id", "mac-nicht-erreichbar", "ohne-kopplung"],
             "notaus-mac": ["bestaetigen", "aktiv", "aufheben-touch-id", "menue"],
         ]
         for (page, frames) in expected {

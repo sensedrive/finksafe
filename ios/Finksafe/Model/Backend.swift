@@ -12,6 +12,16 @@ protocol Backend: Sendable {
     func grant(entries: [String], minutes: Int, reason: String) async throws
     func updateToken(_ token: String?) async throws
     func unpair() async throws
+    /// Triggers the Not-Aus with the device key (no Face ID). `origin` nil = the paired Mac; else another instance of
+    /// the Verbund, called directly because the Mac did not answer.
+    func triggerEmergency(at origin: URL?) async throws -> EmergencyState
+    /// Face ID, then lifts the Not-Aus for the whole Verbund (`origin` as above).
+    func liftEmergency(at origin: URL?, reason: String) async throws -> EmergencyState
+}
+
+/// Reply of `notaus` and `notaus_lift`.
+private struct EmergencyReply: Decodable {
+    let notaus: EmergencyState?
 }
 
 struct RemoteBackend: Backend {
@@ -58,5 +68,23 @@ struct RemoteBackend: Backend {
 
     func unpair() async throws {
         let _: Ack = try await client.call(device: device, action: .unpair)
+    }
+
+    func triggerEmergency(at origin: URL?) async throws -> EmergencyState {
+        let reply: EmergencyReply = try await emergencyClient(origin).call(device: device, action: .notaus)
+        guard let state = reply.notaus else { throw APIError.malformed }
+        return state
+    }
+
+    func liftEmergency(at origin: URL?, reason: String) async throws -> EmergencyState {
+        let context = try await DeviceKeys.authenticate(reason: reason)
+        let reply: EmergencyReply = try await emergencyClient(origin).call(device: device, action: .notausLift, context: context)
+        guard let state = reply.notaus else { throw APIError.malformed }
+        return state
+    }
+
+    /// The other instances know this iPhone by the same device ID (sync record `remote_device`).
+    private func emergencyClient(_ origin: URL?) -> APIClient {
+        APIClient(origin: origin ?? client.origin, timeout: 6)
     }
 }

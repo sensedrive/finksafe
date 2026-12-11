@@ -39,6 +39,11 @@ final class AppModel {
     var replaceLink: PairLink?
     /// Unpairing at the Mac failed; offer to forget the pairing on this iPhone only.
     var offerLocalUnpair = false
+    /// The other instances of the Verbund with an address, from the last status; called directly when the Mac does not
+    /// answer while triggering the Not-Aus.
+    private(set) var knownInstances: [KnownInstance] = []
+    /// Not-Aus as reported by an instance called directly while the Mac did not answer; cleared by the next status.
+    private(set) var directEmergency: DirectEmergency?
     let isDemo: Bool
 
     @ObservationIgnored private var backend: (any Backend)?
@@ -57,6 +62,7 @@ final class AppModel {
         }
         #endif
         isDemo = false
+        knownInstances = KnownInstance.load()
         if let saved = Pairing.load() {
             if DeviceKeys.exist {
                 pairing = saved
@@ -160,7 +166,10 @@ final class AppModel {
         if !isDemo {
             DeviceKeys.delete()
             Pairing.clear()
+            KnownInstance.save([])
         }
+        knownInstances = []
+        directEmergency = nil
         pairing = nil
         backend = nil
         status = nil
@@ -194,6 +203,8 @@ final class AppModel {
             statusDate = .now
             connectionError = nil
             deviceUnknown = false
+            directEmergency = nil
+            rememberInstances(status.notaus)
             if var pairing, !isDemo, pairing.mac != status.mac || pairing.name != status.device.name {
                 pairing.mac = status.mac
                 pairing.name = status.device.name
@@ -206,6 +217,95 @@ final class AppModel {
             connectionError = "Dieses iPhone ist am Mac nicht mehr gekoppelt."
         } catch {
             connectionError = Self.describe(error)
+        }
+    }
+
+    /// Keeps the other instances with their addresses for the Not-Aus fallback (a broker without Not-Aus: unchanged).
+    private func rememberInstances(_ state: EmergencyState?) {
+        guard let state, let pairing else { return }
+        let others = KnownInstance.others(in: state, macOrigin: pairing.origin)
+        guard others != knownInstances else { return }
+        knownInstances = others
+        if !isDemo { KnownInstance.save(others) }
+    }
+
+    // MARK: Not-Aus
+
+    struct DirectEmergency {
+        var state: EmergencyState
+        /// The instance that answered; lifting goes there while the Mac does not answer.
+        var origin: URL
+    }
+
+    /// The Not-Aus currently shown: from an instance called directly while the Mac does not answer, else from the
+    /// Mac's status.
+    var emergency: EmergencyState? { directEmergency?.state ?? status?.notaus }
+
+    /// Triggers the Not-Aus (device key, no Face ID). If the Mac does not answer, every other known instance is called
+    /// directly, and the alert says which confirmed and which were unreachable.
+    func triggerEmergency() async {
+        guard let backend, begin("notaus") else { return }
+        defer { end("notaus") }
+        do {
+            let state = try await backend.triggerEmergency(at: nil)
+            status?.notaus = state
+            showToast("Not-Aus ausgelöst")
+            await refresh()
+        } catch let error where Self.macDidNotAnswer(error) {
+            await triggerDirectly(backend)
+        } catch {
+            report(error, title: "Not-Aus fehlgeschlagen")
+            await refresh()
+        }
+    }
+
+    private func triggerDirectly(_ backend: any Backend) async {
+        let targets = knownInstances
+        guard !targets.isEmpty else {
+            message = Message(title: "Not-Aus nicht ausgelöst", text: EmergencyText.noOthers)
+            return
+        }
+        let replies = await withTaskGroup(of: (Int, EmergencyState?).self, returning: [EmergencyState?].self) { group in
+            for (index, target) in targets.enumerated() {
+                group.addTask { (index, try? await backend.triggerEmergency(at: target.origin)) }
+            }
+            var replies = [EmergencyState?](repeating: nil, count: targets.count)
+            for await (index, state) in group { replies[index] = state }
+            return replies
+        }
+        let outcome = DirectEmergencyReport(targets: targets, replies: replies)
+        // Replaces an older direct state too (e.g. one lifted directly before), or the card would not come back.
+        if let answer = outcome.answer { directEmergency = DirectEmergency(state: answer.state, origin: answer.origin) }
+        message = Message(title: outcome.title, text: outcome.text)
+    }
+
+    /// Face ID, then lifts the Not-Aus for every instance: at the Mac, or, while it does not answer, at the instance
+    /// that took the Not-Aus directly.
+    func liftEmergency() async {
+        guard let backend, begin("notaus_lift") else { return }
+        defer { end("notaus_lift") }
+        let origin = directEmergency?.origin
+        do {
+            let state = try await backend.liftEmergency(at: origin, reason: EmergencyText.liftReason)
+            if let origin {
+                directEmergency = DirectEmergency(state: state, origin: origin)
+            } else {
+                status?.notaus = state
+            }
+            showToast("Not-Aus aufgehoben")
+            await refresh()
+        } catch {
+            report(error, title: "Aufheben fehlgeschlagen")
+            await refresh()
+        }
+    }
+
+    /// The Mac does not answer at all (asleep, off, no Tailscale), as opposed to answering with an error.
+    static func macDidNotAnswer(_ error: Error) -> Bool {
+        switch error as? APIError {
+        case .unreachable: true
+        case .http(let code): code >= 502
+        default: false
         }
     }
 
@@ -417,6 +517,7 @@ final class AppModel {
         case "invalid_request": return "Der Mac hat die Anfrage nicht verstanden."
         case "not_configured": return "Die Fernfreigabe ist auf dem Mac nicht eingerichtet."
         case "locked", "vault_locked": return "Der Tresor auf dem Mac ist gesperrt."
+        case "emergency_stop": return "Not-Aus aktiv: Finksafe ist auf allen Instanzen gesperrt, bis ein Mensch ihn aufhebt."
         default: return "Der Mac meldet „\(code)“."
         }
     }
