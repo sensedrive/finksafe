@@ -7,7 +7,8 @@ on:
 
 jobs:
   test:
-    runs-on: macos-latest
+    # Same Xcode as local release builds. Swift 6.3.3 (Xcode 26.6, macos-latest) crashes in `swift build -c release`.
+    runs-on: xcode-27
     steps:
       - uses: actions/checkout@v4
       - name: Swift version
