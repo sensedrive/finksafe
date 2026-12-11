@@ -30,6 +30,10 @@ Geheimnisse nie als Argument: verdeckte Eingabe oder --stdin (eine Zeile je Gehe
   finksafe-cli commands forget <eintrag> <id>
   finksafe-cli log [--commands] [--limit N]  Protokoll (--commands: nur Befehle); auch: audit
 
+  finksafe-cli notaus                        Not-Aus: Zustand, auslösendes Gerät, Instanzen des Verbunds
+  finksafe-cli notaus trigger [--yes]        Not-Aus für alle Instanzen: sperrt alles, bis ihn ein Mensch aufhebt
+  finksafe-cli notaus lift [--yes]           Not-Aus für alle Instanzen aufheben (danach gesperrt wie nach einem Neustart)
+
   finksafe-cli remote status | setup [--host <rechner>.ts.net] [--port 47124] [--ntfy-server URL] [--ntfy-topic THEMA]
                                      [--ntfy-token | --clear-ntfy-token] [--no-serve]
   finksafe-cli remote enroll | pair | test-push | disable
@@ -191,7 +195,7 @@ func confirm(_ question: String) -> Bool {
 
 // MARK: management (what the Mac app does by GUI)
 
-let managementCommands: Set<String> = ["status", "entry", "key", "requests", "approve", "deny", "grants", "lock", "audit", "plugins"]
+let managementCommands: Set<String> = ["status", "entry", "key", "requests", "approve", "deny", "grants", "lock", "audit", "plugins", "notaus"]
 
 private func string(_ value: Any?) -> String { value as? String ?? "?" }
 
@@ -251,6 +255,7 @@ func runManagement() {
         op("lock")
         print("✓ Alle Freigaben beendet")
     case "audit": logCommand()
+    case "notaus": emergencyCommand()
     case "plugins":
         for plugin in (statusReply()["plugins"] as? [[String: Any]] ?? []) {
             print("\(string(plugin["id"]))  \(string(plugin["name"]))")
@@ -281,8 +286,45 @@ private func printStatus() {
         print("Fernfreigabe: nicht eingerichtet – Freigaben nur mit finksafe-cli approve (oder finksafe-cli remote setup)")
     }
     syncSummary(status["sync"] as? [String: Any])
+    print(emergencyLine(status["notaus"] as? [String: Any]))
     if let last = status["last_activity"] as? [String: Any] {
         print("Zuletzt: \(string(last["label"])) (vor \((last["seconds_ago"] as? NSNumber)?.intValue ?? 0) s)")
+    }
+}
+
+private func emergencyCommand() {
+    let yes = flag("--yes")
+    let sub = arguments.isEmpty ? "status" : arguments.removeFirst()
+    guard arguments.isEmpty else { fail("unbekannte Option: \(arguments[0])", code: 64) }
+    switch sub {
+    case "status":
+        printEmergency(statusReply()["notaus"] as? [String: Any])
+    case "trigger":
+        let current = statusReply()["notaus"] as? [String: Any]
+        if current?["active"] as? Bool == true {
+            print("Not-Aus ist schon aktiv – nichts geändert.")
+            return printEmergency(current)
+        }
+        guard yes || confirm("Not-Aus auslösen? Alle Freigaben auf allen Instanzen enden, bis ein Mensch ihn aufhebt.") else {
+            fail("abgebrochen (ohne Terminal: --yes)", code: 1)
+        }
+        let answer = op("notaus_trigger")
+        print("✓ Not-Aus ausgelöst")
+        printEmergency(answer["notaus"] as? [String: Any])
+    case "lift":
+        let current = statusReply()["notaus"] as? [String: Any]
+        guard current?["active"] as? Bool == true else {
+            print("Not-Aus ist nicht aktiv – nichts geändert.")
+            return printEmergency(current)
+        }
+        guard yes || confirm("Not-Aus für alle Instanzen aufheben? Danach ist alles gesperrt wie nach einem Neustart.") else {
+            fail("abgebrochen (ohne Terminal: --yes)", code: 1)
+        }
+        let answer = op("notaus_lift")
+        print("✓ Not-Aus aufgehoben")
+        printEmergency(answer["notaus"] as? [String: Any])
+    default:
+        fail("unbekannter Befehl „notaus \(sub)“ – finksafe-cli --help", code: 64)
     }
 }
 

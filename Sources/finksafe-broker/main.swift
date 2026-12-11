@@ -141,7 +141,10 @@ func entryList() -> JSON {
             "granted": .bool(remaining != .null), "remaining": remaining,
         ])
     }
-    return .object(["status": .string("ok"), "entries": .array(entries)])
+    var reply: [String: JSON] = ["status": .string("ok"), "entries": .array(entries)]
+    // Agents keep seeing their entries during a Not-Aus, and why nothing opens.
+    if vault.emergencyActive { reply["emergency_stop"] = .bool(true) }
+    return .object(reply)
 }
 
 func answer(_ request: JSON) async -> JSON {
@@ -164,12 +167,17 @@ func answer(_ request: JSON) async -> JSON {
             record(nil, "unbekannter Eintrag", "invalid_request")
             return statusReply("invalid_request")
         }
+        if let refused = refuseDuringEmergency(entry: entry, record: record) { return refused }
         let status: String
         switch await grants.run(entry: entry.id, { await engine.check(entry) }) {
         case .completed(let result):
             status = [.success, .invalidCredentials, .notSupported].contains(result) ? result.rawValue : "unavailable"
         case .denied(let reason):
             status = reason.rawValue
+        }
+        if status == DenyReason.emergencyStop.rawValue {
+            record(entry, nil, status)
+            return emergencyReply()
         }
         lastActivity.record("check_login \(entry.name) → \(status)")
         logLine("finksafe-broker", "check_login \(entry.id) -> \(status)")
@@ -182,6 +190,7 @@ func answer(_ request: JSON) async -> JSON {
             return statusReply("invalid_request")
         }
         let method = request["method"].map { String($0.text.prefix(10)) } ?? "?"
+        if let refused = refuseDuringEmergency(method, entry: entry, record: record) { return refused }
         guard let routed = RoutedRequest(json: request) else {
             lastActivity.record("request \(entry.name) → invalid_request")
             record(entry, "\(method) (ungültige Anfrage)", "invalid_request")
@@ -190,7 +199,7 @@ func answer(_ request: JSON) async -> JSON {
         let reply: JSON
         switch await grants.run(entry: entry.id, { await engine.request(entry, routed) }) {
         case .completed(let result): reply = result
-        case .denied(let reason): reply = statusReply(reason.rawValue)
+        case .denied(let reason): reply = reason == .emergencyStop ? emergencyReply() : statusReply(reason.rawValue)
         }
         let result: String = if case .number(let code)? = reply["http_status"] { "HTTP \(Int(code))" } else { reply["status"]?.text ?? "?" }
         // Only method and validated path are logged: never bodies, queries or responses.
@@ -212,6 +221,12 @@ func answer(_ request: JSON) async -> JSON {
             logLine("finksafe-broker", "unlock denied")
             record(nil, "ungültiger Schlüssel", "denied")
             return statusReply("denied")
+        }
+        // Not even a valid agent key opens anything during a Not-Aus.
+        if let refused = refuseDuringEmergency(key.name, record: record) {
+            lastActivity.record("unlock „\(key.name)“ → Not-Aus")
+            logLine("finksafe-broker", "unlock by key \(key.id) refused: emergency stop")
+            return refused
         }
         let known = Set(vault.snapshot().entries.map(\.id))
         let scope = key.entries.map { Set($0).intersection(known) }
@@ -364,6 +379,7 @@ func statusPayload() -> [String: JSON] {
     ]
     payload.merge(remoteStatus()) { _, new in new }
     payload["sync"] = syncStatusJSON()
+    payload["notaus"] = emergencyJSON()
     if let last = lastActivity.snapshot() {
         payload["last_activity"] = .object(["label": .string(last.label), "seconds_ago": .number(Double(last.secondsAgo))])
     }
@@ -567,6 +583,7 @@ func handle(_ request: JSON, actor: JSON = appActor) -> JSON {
         }
 
     case "grant":
+        guard !vault.emergencyActive else { return failure(DenyReason.emergencyStop.rawValue) }
         let seconds: Double = if case .number(let value)? = request["seconds"] { value } else { GrantController.maximumDuration }
         var scope: Set<String>?
         if case .array(let ids)? = request["entries"] {
@@ -631,7 +648,7 @@ func handle(_ request: JSON, actor: JSON = appActor) -> JSON {
         }
 
     default:
-        return handleRemote(op, request, actor: actor) ?? handleSync(op, request) ?? failure("unknown_op")
+        return handleRemote(op, request, actor: actor) ?? handleSync(op, request) ?? handleEmergency(op, actor: actor) ?? failure("unknown_op")
     }
 }
 
@@ -639,7 +656,8 @@ func handle(_ request: JSON, actor: JSON = appActor) -> JSON {
 func auditAppAction(_ request: JSON, _ response: JSON, before: VaultData, started: Date, actor: JSON = appActor) {
     // Approvals and denials write their own records (with the requesting agent).
     guard case .string(let op)? = request["op"], !["status", "audit_log", "delete_vault", "approve_request", "deny_request", "sync_status",
-                                                      "command_approve", "command_forget", "toolbox"].contains(op) else { return }
+                                                      "command_approve", "command_forget", "toolbox", "notaus_trigger",
+                                                      "notaus_lift"].contains(op) else { return }
     let after = vault.snapshot()
     func entry(_ id: String?) -> (id: String, name: String)? {
         guard let id, let found = after.entries.first(where: { $0.id == id }) ?? before.entries.first(where: { $0.id == id }) else { return nil }

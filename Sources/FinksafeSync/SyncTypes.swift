@@ -163,9 +163,15 @@ public enum SyncMerge {
     /// only keep the result deterministic if not.
     public static func wins(_ candidate: SyncRecord, over current: SyncRecord) -> Bool {
         if candidate.rev != current.rev { return candidate.rev > current.rev }
+        // Not-Aus (ADR 0009): the same version as „active“ and „not active“ means active.
+        if candidate.kind == "notaus", active(candidate) != active(current) { return active(candidate) }
         if candidate.by != current.by { return candidate.by > current.by }
         if candidate.deleted != current.deleted { return candidate.deleted }
         return canonical(current.data).lexicographicallyPrecedes(canonical(candidate.data))
+    }
+
+    private static func active(_ record: SyncRecord) -> Bool {
+        !record.deleted && record.data?["active"] == .bool(true)
     }
 
     /// Sorted-keys JSON; nil and null are equal.

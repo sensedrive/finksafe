@@ -5,6 +5,8 @@
 //   request       HTTP request through Finksafe, logged in as the entry (path must be allowed by its plugin)
 //   unlock        grant access with the agent key configured for this server (FINKSAFE_AGENT_KEY)
 //   lock          end all grants
+//   (Not-Aus: unlock, request_access, request and check_login answer emergency_stop with a sentence, as an error;
+//    list_entries keeps answering with emergency_stop: true)
 //   request_access ask the human for entries: ntfy push, approval with Face ID on the iPhone or Touch ID at the Mac
 //   finksafe_toolbox  command-line tools Finksafe can run with an entry (installed?, fitting entries, examples)
 //   finksafe_exec     run a command with an entry's secret injected (env/stdin/temp file, never argv); every new
@@ -20,9 +22,14 @@
 import net from 'node:net';
 import readline from 'node:readline';
 
-const CHECK_STATUSES = ['success', 'invalid_credentials', 'locked', 'expired', 'unavailable', 'invalid_request'];
-const REQUEST_STATUSES = ['ok', 'locked', 'expired', 'not_configured', 'invalid_request', 'unavailable', 'login_failed'];
-const ACCESS_STATUSES = ['approved', 'pending', 'denied', 'expired', 'not_configured', 'invalid_request', 'too_many_requests', 'unavailable'];
+const EMERGENCY_STOP = 'emergency_stop';
+const EMERGENCY_MESSAGE = 'Not-Aus aktiv: Finksafe ist auf allen Instanzen gesperrt, bis ein Mensch ihn aufhebt.';
+const CHECK_STATUSES = ['success', 'invalid_credentials', 'locked', 'expired', 'unavailable', 'invalid_request', EMERGENCY_STOP];
+const REQUEST_STATUSES = ['ok', 'locked', 'expired', 'not_configured', 'invalid_request', 'unavailable', 'login_failed', EMERGENCY_STOP];
+const ACCESS_STATUSES = [
+  'approved', 'pending', 'denied', 'expired', 'not_configured', 'invalid_request', 'too_many_requests', 'unavailable', EMERGENCY_STOP,
+];
+const EMERGENCY_HINT = ' emergency_stop: Not-Aus aktiv, nichts lässt sich freigeben, bis ein Mensch ihn aufhebt (message erklärt es).';
 const EXEC_STATUSES = [
   'ok', 'approval_required', 'denied', 'expired', 'locked', 'not_granted', 'tool_missing', 'secret_in_arguments',
   'unknown_field', 'invalid_request', 'cwd_missing', 'spawn_failed', 'too_many_requests', 'already_used', 'unavailable',
@@ -49,7 +56,7 @@ const TOOLS = [
     title: 'Finksafe-Einträge auflisten',
     description:
       'Listet die Zugänge in Finksafe: id, name, plugin, base (Basis-URL), allow (erlaubte Pfade), granted (freigegeben?), remaining (Sekunden). ' +
-      'Enthält nie Passwörter oder Tokens.',
+      'Enthält nie Passwörter oder Tokens. emergency_stop: true heißt Not-Aus aktiv – dann gibt es keinen Zugang, bis ein Mensch ihn aufhebt.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
@@ -58,11 +65,11 @@ const TOOLS = [
     title: 'Login prüfen',
     description:
       'Prüft, ob die Anmeldung für einen Eintrag funktioniert. Antwort nur: success, invalid_credentials, ' +
-      'locked (nicht freigegeben), expired (Freigabe abgelaufen), unavailable oder invalid_request.',
+      'locked (nicht freigegeben), expired (Freigabe abgelaufen), unavailable oder invalid_request.' + EMERGENCY_HINT,
     inputSchema: { type: 'object', properties: { entry: ENTRY }, required: ['entry'], additionalProperties: false },
     outputSchema: {
       type: 'object',
-      properties: { status: { type: 'string', enum: CHECK_STATUSES } },
+      properties: { status: { type: 'string', enum: CHECK_STATUSES }, message: { type: 'string' } },
       required: ['status'],
       additionalProperties: false,
     },
@@ -81,7 +88,7 @@ const TOOLS = [
       'redacted nennt ihre Anzahl. Nicht prüfbare Binärdaten (Archive, PDFs) gibt es nicht, dann steht withheld da. ' +
       'Versuche nicht, geschwärzte Werte auf anderem Weg zu beschaffen. ' +
       'Andere status: locked/expired (Mensch muss freigeben oder unlock), not_configured, invalid_request, login_failed, unavailable. ' +
-      'http_status 401/403 heißt: der Zugang darf das nicht.',
+      'http_status 401/403 heißt: der Zugang darf das nicht.' + EMERGENCY_HINT,
     inputSchema: {
       type: 'object',
       properties: {
@@ -114,7 +121,8 @@ const TOOLS = [
     title: 'Freigabe mit Agentenschlüssel',
     description:
       'Gibt die Einträge, für die der hinterlegte Agentenschlüssel gilt, für 60 Minuten frei. Keine Parameter: ' +
-      'der Schlüssel steht in der Konfiguration dieses MCP-Servers. Antwort: unlocked (mit Einträgen), denied oder not_configured.',
+      'der Schlüssel steht in der Konfiguration dieses MCP-Servers. Antwort: unlocked (mit Einträgen), denied oder not_configured.' +
+      EMERGENCY_HINT,
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
@@ -135,7 +143,7 @@ const TOOLS = [
       'Der Aufruf wartet bis zu wait_seconds (0–120, Standard 60) auf die Entscheidung. Antwort status: ' +
       'approved (freigegeben, jetzt request benutzen), pending (noch offen: erneut mit request_id aufrufen, nicht neu anfragen), ' +
       'denied (abgelehnt), expired (nach 5 Minuten ohne Entscheidung), not_configured (Fernfreigabe in der App nicht eingerichtet), ' +
-      'invalid_request (unknown_entries nennt unbekannte Einträge), too_many_requests (schon drei offene Anfragen).',
+      'invalid_request (unknown_entries nennt unbekannte Einträge), too_many_requests (schon drei offene Anfragen).' + EMERGENCY_HINT,
     inputSchema: {
       type: 'object',
       properties: {
@@ -163,6 +171,7 @@ const TOOLS = [
         expires_in: { type: 'number' },
         remaining: { type: 'number' },
         unknown_entries: { type: 'array', items: { type: 'string' } },
+        message: { type: 'string' },
       },
       required: ['status'],
       additionalProperties: false,
@@ -325,15 +334,26 @@ function askBroker(request, waitMs = timeoutMs) {
   });
 }
 
+/** Not-Aus: the broker's status and sentence, passed through (an error, not `unavailable`); null for any other reply. */
+function emergencyStop(reply) {
+  if (reply?.status !== EMERGENCY_STOP) return null;
+  return { status: EMERGENCY_STOP, message: typeof reply.message === 'string' ? reply.message.slice(0, 300) : EMERGENCY_MESSAGE };
+}
+
 async function callTool(name, args = {}) {
   switch (name) {
     case 'list_entries': {
       const reply = await askBroker({ op: 'list_entries' });
-      return reply?.status === 'ok' ? { status: 'ok', entries: reply.entries ?? [] } : { status: 'unavailable' };
+      if (reply?.status !== 'ok') return { status: 'unavailable' };
+      const result = { status: 'ok', entries: reply.entries ?? [] };
+      if (reply.emergency_stop === true) result.emergency_stop = true;
+      return result;
     }
     case 'check_login': {
-      const status = (await askBroker({ op: 'check_login', entry: args.entry }))?.status;
-      return { status: CHECK_STATUSES.includes(status) ? status : 'unavailable' };
+      const reply = await askBroker({ op: 'check_login', entry: args.entry });
+      const stopped = emergencyStop(reply);
+      if (stopped) return stopped;
+      return { status: CHECK_STATUSES.includes(reply?.status) ? reply.status : 'unavailable' };
     }
     case 'request': {
       const reply = await askBroker({
@@ -345,6 +365,8 @@ async function callTool(name, args = {}) {
         body: args.body ?? null,
         raw: args.raw ?? null,
       });
+      const stopped = emergencyStop(reply);
+      if (stopped) return stopped;
       if (!reply || !REQUEST_STATUSES.includes(reply.status)) return { status: 'unavailable' };
       if (reply.status !== 'ok') return { status: reply.status };
       const result = { status: 'ok', http_status: reply.http_status, content_type: reply.content_type ?? null, body: reply.body ?? null };
@@ -356,6 +378,8 @@ async function callTool(name, args = {}) {
     case 'unlock': {
       if (!agentKey) return { status: 'not_configured' };
       const reply = await askBroker({ op: 'unlock', agent_key: agentKey });
+      const stopped = emergencyStop(reply);
+      if (stopped) return stopped;
       if (reply?.status === 'unlocked') return { status: 'unlocked', entries: reply.entries ?? [], remaining: reply.remaining };
       return { status: ['denied', 'not_configured'].includes(reply?.status) ? reply.status : 'unavailable' };
     }
@@ -370,6 +394,8 @@ async function callTool(name, args = {}) {
           ? { op: 'request_access', request_id: args.request_id, wait_seconds: args.wait_seconds }
           : { op: 'request_access', entries: args.entries, minutes: args.minutes, reason: args.reason, wait_seconds: args.wait_seconds };
       const reply = await askBroker(request, Math.max(timeoutMs, wait * 1000 + 15000));
+      const stopped = emergencyStop(reply);
+      if (stopped) return stopped;
       if (!reply || !ACCESS_STATUSES.includes(reply.status)) return { status: 'unavailable' };
       const result = { status: reply.status };
       if (typeof reply.request_id === 'string') result.request_id = reply.request_id;
@@ -452,6 +478,7 @@ async function handle(message) {
           instructions:
             'Finksafe hält Zugänge (Webseiten-Logins, API-Tokens, Datenbanken, Server) für dich. Erst list_entries, dann request oder check_login mit dem Eintrag. ' +
             'Bei locked: unlock (falls ein Agentenschlüssel konfiguriert ist) oder request_access (der Mensch gibt per Face ID oder Touch ID frei). ' +
+            'Bei emergency_stop (Not-Aus): nicht unlock oder request_access versuchen, sondern dem Menschen Bescheid sagen. ' +
             'Für Kommandozeilenwerkzeuge (psql, docker, kubectl, doctl, ssh …): erst finksafe_toolbox, dann finksafe_exec – das Geheimnis kommt nie in argv, ' +
             'und jeden neuen Befehl bestätigt der Mensch (approval_required: Bescheid sagen, mit request_id weiter warten).',
         },
@@ -467,7 +494,7 @@ async function handle(message) {
     case 'tools/call': {
       const result = await callTool(params?.name, params?.arguments ?? {});
       if (!result) return error(id, -32602, 'Unknown tool');
-      const text = params.name === 'check_login' ? result.status : JSON.stringify(result);
+      const text = params.name === 'check_login' && !result.message ? result.status : JSON.stringify(result);
       const failed = !OK_STATUSES.has(result.status) || (result.http_status ?? 0) >= 400 ||
         (params.name === 'lock' && result.status !== 'locked') || (params.name === 'check_login' && result.status !== 'success' && result.status !== 'invalid_credentials' && result.status !== 'locked') ||
         (params.name === 'finksafe_exec' && result.status === 'ok' && result.exit_code !== 0);

@@ -87,6 +87,8 @@ public struct VaultData: Codable, Sendable, Equatable {
     public var remote: RemoteSettings?
     /// Sync membership and merged records; nil while not syncing.
     public var sync: SyncState?
+    /// Not-Aus of the Verbund (ADR 0009); nil until it was triggered once here or taken over.
+    public var notaus: EmergencyStop?
 
     public init() {}
 

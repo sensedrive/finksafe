@@ -287,4 +287,163 @@ final class SyncEngineTests: XCTestCase {
         let again = try JSONDecoder.vault.decode(VaultData.self, from: JSONEncoder.vault.encode(decoded))
         XCTAssertEqual(again, decoded)
     }
+
+    // MARK: Not-Aus (ADR 0009)
+
+    private func stop(_ device: Device) -> EmergencyStop? { device.data.notaus }
+
+    private func ack(_ device: Device, by other: Device) -> EmergencyAck? { device.data.sync?.emergencyAcks[other.id] }
+
+    func testEmergencyStopSpreadsToAllDevicesAndLiftsTheSameWay() throws {
+        let a = try device(entries: [entry("github", name: "GitHub", password: "v1")])
+        let b = try device(), c = try device()
+        try group(a, b, c)
+        try syncAll([a, b, c])
+
+        // A triggers; C is "off" and does not sync.
+        let triggered = try a.vault.setEmergency(active: true, via: "cli", deviceName: "fallback")
+        XCTAssertTrue(triggered.changed)
+        XCTAssertEqual(triggered.state.deviceID, a.id)
+        XCTAssertEqual(triggered.state.deviceName, "Mac A")
+        XCTAssertEqual(triggered.state.via, "cli")
+        XCTAssertFalse(try a.vault.setEmergency(active: true, via: "app", deviceName: "x").changed, "already active: nothing changes")
+        XCTAssertNil(try a.sync().emergency, "an own change is no takeover")
+        let version = try XCTUnwrap(a.data.sync?.emergencyVersion)
+
+        let reportB = try b.sync()
+        XCTAssertEqual(reportB.emergency?.adopted, triggered.state)
+        XCTAssertNil(reportB.emergency?.previous)
+        XCTAssertEqual(stop(b), triggered.state)
+        XCTAssertEqual(ack(b, by: b)?.version, version)
+        XCTAssertNil(stop(c))
+
+        // C comes back and takes it over on its first sync.
+        let reportC = try c.sync()
+        XCTAssertEqual(reportC.emergency?.adopted.active, true)
+        XCTAssertEqual(stop(c)?.active, true)
+        try syncAll([a, b, c])
+        for viewer in [a, b, c] {
+            for member in [a, b, c] { XCTAssertEqual(ack(viewer, by: member)?.version, version, "ack of \(member.id) seen") }
+        }
+        XCTAssertNil(try a.sync().emergency)
+        XCTAssertFalse(try a.sync().written, "acks settle")
+
+        // B lifts: a higher version of the same record, everywhere.
+        let lifted = try b.vault.setEmergency(active: false, via: "app", deviceName: "x")
+        XCTAssertTrue(lifted.changed)
+        try b.sync()
+        let liftVersion = try XCTUnwrap(b.data.sync?.emergencyVersion)
+        XCTAssertGreaterThan(liftVersion, version)
+        let reportA = try a.sync()
+        XCTAssertEqual(reportA.emergency?.previous?.active, true)
+        XCTAssertEqual(reportA.emergency?.adopted.active, false)
+        try syncAll([c, a, b])
+        for viewer in [a, b, c] {
+            XCTAssertEqual(stop(viewer)?.active, false)
+            XCTAssertEqual(stop(viewer)?.deviceID, b.id)
+            for member in [a, b, c] { XCTAssertEqual(ack(viewer, by: member)?.version, liftVersion) }
+        }
+    }
+
+    func testEmergencyInstancesShowWhoConfirmed() throws {
+        let a = try device(), b = try device(), c = try device()
+        try group(a, b, c)
+        try a.vault.setEmergency(active: true, via: "app", deviceName: "x")
+        try syncAll([a, b])
+        func instances(_ device: Device) -> [String: EmergencyInstance] {
+            Dictionary(uniqueKeysWithValues: device.engine.status().emergencyInstances(stop: device.data.notaus, state: device.data.sync)
+                .map { ($0.id, $0) })
+        }
+        var seen = instances(a)
+        XCTAssertEqual(Set(seen.keys), [a.id, b.id, c.id])
+        XCTAssertTrue(seen[a.id]!.confirmed && seen[a.id]!.isSelf)
+        XCTAssertTrue(seen[b.id]!.confirmed)
+        XCTAssertFalse(seen[c.id]!.confirmed, "C has not synced since: noch nicht erreicht")
+        XCTAssertEqual(seen[c.id]?.platform, "linux")
+        _ = try b.engine.sync(origin: "https://b.ts.net:47124")
+        try syncAll([c, a], rounds: 1)
+        seen = instances(a)
+        XCTAssertTrue(seen[c.id]!.confirmed)
+        XCTAssertEqual(seen[b.id]?.origin, "https://b.ts.net:47124")
+
+        // Lifted on A, not synced yet: only A holds it.
+        try a.vault.setEmergency(active: false, via: "app", deviceName: "x")
+        seen = instances(a)
+        XCTAssertTrue(seen[a.id]!.confirmed)
+        XCTAssertFalse(seen[b.id]!.confirmed)
+        try a.engine.remove(memberID: c.id)
+        try syncAll([a, b])
+        seen = instances(a)
+        XCTAssertEqual(Set(seen.keys), [a.id, b.id], "removed devices do not count")
+        XCTAssertTrue(seen[b.id]!.confirmed)
+    }
+
+    func testNewDeviceTakesOverEmergencyStop() throws {
+        let a = try device(), b = try device()
+        try a.engine.create(folder: folder, deviceName: "Mac A", platform: "macos", origin: nil)
+        try a.vault.setEmergency(active: true, via: "app", deviceName: "x")
+        try a.sync()
+        _ = try b.engine.requestJoin(folder: folder, deviceName: "Linux B", platform: "linux")
+        try a.engine.approve(memberID: b.id)
+        XCTAssertEqual(try b.sync().emergency?.adopted.active, true)
+        XCTAssertEqual(stop(b)?.deviceID, a.id)
+    }
+
+    func testEmergencyStopTieMeansActive() throws {
+        let active = SyncRecord(kind: "notaus", key: "verbund", rev: 7, by: "aaa", deleted: false,
+                                data: .object(["active": .bool(true)]))
+        let inactive = SyncRecord(kind: "notaus", key: "verbund", rev: 7, by: "zzz", deleted: false,
+                                  data: .object(["active": .bool(false)]))
+        XCTAssertEqual(SyncMerge.winners([[active], [inactive]])["notaus/verbund"], active)
+        XCTAssertEqual(SyncMerge.winners([[inactive], [active]])["notaus/verbund"], active)
+        let newer = SyncRecord(kind: "notaus", key: "verbund", rev: 8, by: "aaa", deleted: false, data: .object(["active": .bool(false)]))
+        XCTAssertEqual(SyncMerge.winners([[active], [newer]])["notaus/verbund"], newer)
+        // Other kinds keep the writer tie-break.
+        let x = SyncRecord(kind: "entry", key: "k", rev: 7, by: "aaa", deleted: false, data: .object(["active": .bool(true)]))
+        let y = SyncRecord(kind: "entry", key: "k", rev: 7, by: "zzz", deleted: false, data: .object(["active": .bool(false)]))
+        XCTAssertEqual(SyncMerge.winners([[x], [y]])["entry/k"], y)
+
+        // Through the engine: A lifts while B (same Lamport clock) triggers again.
+        let a = try device(), b = try device()
+        try group(a, b)
+        try syncAll([a, b])
+        try a.vault.setEmergency(active: true, via: "app", deviceName: "x")
+        try syncAll([a, b])
+        try a.vault.setEmergency(active: false, via: "app", deviceName: "x")
+        try b.vault.mutate { data in data.notaus?.time = Date(timeIntervalSince1970: 1_900_000_000) }
+        try a.sync()
+        try b.sync()
+        XCTAssertEqual(a.data.sync?.emergencyVersion, b.data.sync?.emergencyVersion)
+        try syncAll([a, b])
+        XCTAssertEqual(stop(a)?.active, true)
+        XCTAssertEqual(stop(b)?.active, true)
+    }
+
+    func testRemovedDeviceCannotChangeEmergencyStop() throws {
+        let a = try device(), b = try device(), c = try device()
+        try group(a, b, c)
+        try a.vault.setEmergency(active: true, via: "app", deviceName: "x")
+        try syncAll([a, b, c])
+        XCTAssertEqual(stop(c)?.active, true)
+
+        try a.engine.remove(memberID: c.id)
+        try c.vault.setEmergency(active: false, via: "cli", deviceName: "x")
+        try c.sync()
+        try syncAll([a, b])
+        XCTAssertEqual(stop(a)?.active, true)
+        XCTAssertEqual(stop(b)?.active, true)
+        XCTAssertNil(a.data.sync?.emergencyAcks[c.id].flatMap { $0.version > (a.data.sync?.emergencyVersion ?? 0) ? $0 : nil })
+    }
+
+    func testEmergencyStopWithoutSyncAndOldVault() throws {
+        let vault = Vault(store: MemoryStore())
+        XCTAssertFalse(vault.emergencyActive)
+        let result = try vault.setEmergency(active: true, via: "cli", deviceName: "server-1")
+        XCTAssertEqual(result.state.deviceName, "server-1")
+        XCTAssertEqual(result.state.deviceID, "")
+        XCTAssertTrue(vault.emergencyActive)
+        let reloaded = try JSONDecoder.vault.decode(VaultData.self, from: JSONEncoder.vault.encode(vault.snapshot()))
+        XCTAssertEqual(reloaded.notaus, result.state)
+        XCTAssertThrowsError(try vault.setEmergency(active: true, via: "mcp", deviceName: "x"))
+    }
 }

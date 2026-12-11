@@ -39,9 +39,9 @@ func verifyLoginPassword(_ password: String) -> Bool {
 let remoteAdminActions: Set<String> = [
     "status", "setup", "enroll", "test_push", "delete_passkey", "disable", "pair", "apns", "delete_device",
     "sync_status", "sync_create", "sync_join", "sync_approve", "sync_remove", "sync_leave", "sync_now",
-    "command_list", "command_forget", "audit",
+    "command_list", "command_forget", "audit", "notaus_status",
 ]
-let readOnlyAdminActions: Set<String> = ["status", "sync_status", "command_list", "audit"]
+let readOnlyAdminActions: Set<String> = ["status", "sync_status", "command_list", "audit", "notaus_status"]
 
 /// Request-channel op `remote_admin` (see README „Fernfreigabe per Terminal“).
 func remoteAdmin(_ request: JSON, record: (VaultEntry?, String?, String) -> Void) async -> JSON {
@@ -79,6 +79,12 @@ func remoteAdminAction(_ action: String, _ request: JSON, actor: JSON, record: (
         // Names, fingerprints, folder – no keys.
         record(nil, "sync_status", "ok")
         return .object(["status": .string("ok"), "sync": syncStatusJSON()])
+    }
+
+    if action == "notaus_status" {
+        // State and instances only; triggering and lifting are not terminal actions on the Mac.
+        record(nil, action, "ok")
+        return .object(["status": .string("ok"), "notaus": emergencyJSON()])
     }
 
     if action == "command_list" {

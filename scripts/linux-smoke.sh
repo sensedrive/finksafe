@@ -144,6 +144,68 @@ check "Audit: Prüfkette intakt" contains "$audit_text" "Prüfkette intakt"
 check "finksafe-cli lock" cli lock
 check "Nach lock: request → locked" test "$(request /v2/account | field status)" = "locked"
 
+# --- Not-Aus (ADR 0009): auslösen, durchsetzen, über einen Neustart halten, aufheben
+unlock() { printf '{"op":"unlock","agent_key":"%s","agent":{"client":"smoke","key":"%s"}}' "$agent_key" "$agent_key" | agent; }
+admin_json() { # control request as root on the admin socket → reply
+  python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX); s.connect("/run/finksafe/admin.sock"); s.sendall(sys.stdin.buffer.read() + b"\n")
+data = b""
+while b"\n" not in data:
+    chunk = s.recv(65536)
+    if not chunk:
+        break
+    data += chunk
+sys.stdout.write(data.split(b"\n")[0].decode())'
+}
+stop_sentence="Not-Aus aktiv: Finksafe ist auf allen Instanzen gesperrt, bis ein Mensch ihn aufhebt."
+check "Not-Aus: vorher nicht aktiv" contains "$(cli notaus)" "Not-Aus: nicht aktiv"
+check "Not-Aus: unlock mit Agentenschlüssel geht vorher" test "$(unlock | field status)" = "unlocked"
+check "Not-Aus: Agent hat vorher Zugriff (request → ok)" test "$(request /v2/account | field status)" = "ok"
+cli lock >/dev/null
+waiting="$(printf '{"op":"request_access","entries":["mock-api"],"minutes":5,"reason":"Smoke","wait_seconds":0,"agent":{"client":"smoke","name":"wartend"}}' | agent || true)"
+waiting_id="$(field request_id <<<"$waiting" || true)"
+check "Not-Aus: offene Anfrage vorher" test "$(field status <<<"$waiting")" = "pending"
+check "Not-Aus: unlock gibt wieder frei" test "$(unlock | field status)" = "unlocked"
+check "Not-Aus ohne Bestätigung (kein Terminal, kein --yes) bricht ab" exit_code 1 as alice /usr/local/bin/finksafe-cli notaus trigger </dev/null
+check "Not-Aus auslösen: finksafe-cli notaus trigger --yes (alice)" as alice /usr/local/bin/finksafe-cli notaus trigger --yes
+shown="$(cli notaus || true)"
+check "finksafe-cli notaus: aktiv, mit Zeit und Gerät" contains "$shown" "Not-Aus aktiv seit .*, ausgelöst laut .* über Terminal"
+check "finksafe-cli status nennt den Not-Aus" contains "$(cli status)" "Not-Aus: AKTIV"
+check "Not-Aus: laufende Freigabe beendet (request → emergency_stop)" test "$(request /v1/echo | field status)" = "emergency_stop"
+check "Not-Aus: offene Anfrage abgelehnt" contains "$(cli requests)" "Keine offenen Anfragen."
+waited="$(printf '{"op":"request_access","request_id":"%s","wait_seconds":0,"agent":{"client":"smoke"}}' "$waiting_id" | agent || true)"
+check "Not-Aus: wartender Agent bekommt emergency_stop" test "$(field status <<<"$waited")" = "emergency_stop"
+refused="$(unlock || true)"
+check "Not-Aus: unlock mit gültigem Agentenschlüssel → emergency_stop" test "$(field status <<<"$refused")" = "emergency_stop"
+check "Not-Aus: … mit dem erklärenden Satz" test "$(field message <<<"$refused")" = "$stop_sentence"
+asked="$(printf '{"op":"request_access","entries":["mock-api"],"minutes":5,"wait_seconds":0,"agent":{"client":"smoke","key":"%s"}}' "$agent_key" | agent || true)"
+check "Not-Aus: request_access → emergency_stop" test "$(field status <<<"$asked")" = "emergency_stop"
+check "Not-Aus: request_access legt keine Anfrage an" contains "$(cli requests)" "Keine offenen Anfragen."
+check "Not-Aus: check_login → emergency_stop" test \
+  "$(printf '{"op":"check_login","entry":"mock-api","agent":{"client":"smoke","key":"%s"}}' "$agent_key" | agent | field status)" = "emergency_stop"
+check "Not-Aus: list_entries antwortet mit emergency_stop: true" test \
+  "$(printf '%s' '{"op":"list_entries","agent":{"client":"smoke"}}' | agent | field emergency_stop)" = "True"
+check "Not-Aus: grant über den Steuerkanal abgewiesen" test "$(printf '%s' '{"op":"grant","seconds":60}' | admin_json | field error)" = "emergency_stop"
+check "Not-Aus: finksafe-cli approve abgewiesen" exit_code 1 as alice /usr/local/bin/finksafe-cli approve "$waiting_id"
+check "Not-Aus: lock geht weiter" cli lock
+check "Not-Aus: notaus trigger ein zweites Mal ändert nichts" contains "$(cli notaus trigger --yes)" "schon aktiv"
+audit_text="$(cli audit --limit 40 || true)"
+check "Audit: notaus beim Auslösen (alice, über Terminal)" contains "$audit_text" "alice  notaus  ausgelöst laut .* über Terminal"
+check "Audit: abgewiesener unlock mit emergency_stop" contains "$audit_text" "unlock  smoke-agent  → emergency_stop"
+check "Audit: offene Anfrage durch den Not-Aus abgelehnt" contains "$audit_text" "Not-Aus  deny_request .*→ emergency_stop"
+check "Audit: finksafe-cli approve mit emergency_stop abgewiesen" contains "$audit_text" "alice  approve_request  .*→ emergency_stop"
+stop_broker
+check "Not-Aus: Neustart" run_broker
+check "Not-Aus: nach dem Neustart weiter aktiv" contains "$(cli notaus)" "Not-Aus aktiv seit"
+check "Not-Aus: nach dem Neustart unlock weiter abgewiesen" test "$(unlock | field status)" = "emergency_stop"
+check "Not-Aus aufheben: finksafe-cli notaus lift --yes (alice)" as alice /usr/local/bin/finksafe-cli notaus lift --yes
+check "Not-Aus: aufgehoben" contains "$(cli notaus)" "Not-Aus: nicht aktiv"
+check "Not-Aus: Aufheben öffnet nichts (request → locked)" test "$(request /v2/account | field status)" = "locked"
+check "Not-Aus: nach dem Aufheben gibt unlock wieder frei" test "$(unlock | field status)" = "unlocked"
+check "Audit: notaus_lift beim Aufheben" contains "$(cli audit --limit 10 || true)" "alice  notaus_lift  aufgehoben laut"
+check "finksafe-cli lock" cli lock
+
 # --- remote setup + enrollment QR (decoded on the host)
 check "remote setup ohne Tailscale (--no-serve)" cli remote setup --host smoke.tail0000.ts.net --no-serve
 enroll="$(cli remote enroll || true)"
