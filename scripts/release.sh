@@ -39,7 +39,9 @@ trap '[ "$COMMITTED" = 1 ] || git checkout -q -- Resources/Info.plist' EXIT
 FINKSAFE_TIMESTAMP=1 scripts/build-app.sh
 swift test
 build/bin/finksafe-plugin-test plugins
-codesign -dv --verbose=2 build/Finksafe.app 2>&1 | grep -q '^Authority=Developer ID Application: ' \
+# grep -q beendet die Pipe früh, codesign stirbt an SIGPIPE und pipefail meldet dann Fehler: erst lesen, dann prüfen.
+SIGNATURE=$(codesign -dv --verbose=2 build/Finksafe.app 2>&1)
+grep -q '^Authority=Developer ID Application: ' <<<"$SIGNATURE" \
   || { echo "release must be signed with a Developer ID Application certificate" >&2; exit 1; }
 
 NOTARY_ARCHIVE="build/Finksafe-$VERSION-notary.zip"
