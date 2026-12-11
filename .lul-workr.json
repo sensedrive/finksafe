@@ -1,0 +1,75 @@
+{
+	"project": "finksafe",
+	"lulWorkr": "^1.1",
+	"configVersion": 1,
+	"repo": {
+		"slug": "sensedrive/finksafe",
+		"defaultBranch": "main"
+	},
+	"github": {
+		"labels": {
+			"queue": "Sandcastle",
+			"ready": "ready-for-agent",
+			"story": "story",
+			"ciFailed": "ci-failed",
+			"grillTicket": "to-grill"
+		}
+	},
+	"workflow": {
+		"ticketBase": "github",
+		"ticket": "github"
+	},
+	"engine": {
+		"kind": "sandcastle",
+		"sandcastle": {
+			"run": "lul-workr sandcastle run",
+			"buildImage": "lul-workr image build",
+			"envFile": ".sandcastle/.env",
+			"defaults": {
+				"agent": "opus-5.5",
+				"parallel": 1
+			},
+			"image": {
+				"node": 24,
+				"extras": [
+					"binutils",
+					"libc6-dev",
+					"libcurl4-openssl-dev",
+					"libedit2",
+					"libgcc-12-dev",
+					"libpython3-dev",
+					"libsqlite3-0",
+					"libstdc++-12-dev",
+					"libxml2-dev",
+					"libz3-dev",
+					"pkg-config",
+					"tzdata",
+					"unzip",
+					"zlib1g-dev",
+					"librsvg2-bin",
+					"shellcheck"
+				]
+			},
+			"sandbox": {
+				"disabledMcpServers": []
+			},
+			"checks": {
+				"implement": ["swift build", "swift test"],
+				"merge": [
+					"swift build",
+					"swift test",
+					".build/debug/finksafe-plugin-test plugins",
+					"npm ci --no-audit --no-fund",
+					"npm run e2e:mocks"
+				],
+				"forbidden": []
+			}
+		}
+	},
+	"gates": ["swift build", "swift test"],
+	"worktree": {
+		"herdr": true,
+		"create": "git worktree add .claude/worktrees/{slug} -b {branch} origin/main",
+		"branchPattern": "feature/{key}-{slug}"
+	}
+}

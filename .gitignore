@@ -9,3 +9,6 @@ sandbox-workspace/
 # iPhone app (generated project, build output)
 ios/Finksafe.xcodeproj/
 ios/build/
+
+# Agent worktrees
+.claude/worktrees/
