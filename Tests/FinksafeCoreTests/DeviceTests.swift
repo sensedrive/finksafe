@@ -116,7 +116,7 @@ final class APNsTests: XCTestCase {
             "request_id": "req1",
         ] as NSDictionary)
         let single = try decode(APNs.requestPayload(requestID: "req2", agent: "Codex", entryCount: 1, minutes: 60))
-        XCTAssertEqual((single["aps"] as? NSDictionary)?.value(forKeyPath: "alert.body") as? String,
+        XCTAssertEqual(((single["aps"] as? NSDictionary)?["alert"] as? NSDictionary)?["body"] as? String,
                        "Codex möchte 1 Eintrag für 60 Minuten.")
 
         let test = try decode(APNs.testPayload())

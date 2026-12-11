@@ -1,10 +1,16 @@
 // finksafe-cli: sets up the Fernfreigabe from a terminal (e.g. over SSH) when nobody is at the Mac for Touch ID.
 // Talks to the running broker (request channel); every change needs the macOS login password.
+// Linux: talks to the broker's admin socket (Unix group finksafe-admin) and also manages entries, keys and approvals.
+#if canImport(CoreImage)
 import CoreImage
+#endif
 import Foundation
 
 setvbuf(stdout, nil, _IOLBF, 0)
 
+#if os(Linux)
+let usage = linuxUsage
+#else
 let usage = """
 finksafe-cli – Fernfreigabe per Terminal einrichten (z. B. per SSH, wenn niemand für Touch ID am Mac ist).
 Finksafe muss laufen. Jede Änderung fragt nach deinem macOS-Anmeldepasswort; nach 3 Fehlversuchen ist das bis zum
@@ -31,6 +37,7 @@ nächsten Start der App gesperrt. Gib das Passwort nur in einem eigenen Terminal
   --password-stdin   Passwort (und ggf. ntfy-Token) zeilenweise von stdin statt vom Terminal
   FINKSAFE_BROKER    host:port des Brokers (Standard 127.0.0.1:47123)
 """
+#endif
 
 func fail(_ message: String, code: Int32 = 1) -> Never {
     FileHandle.standardError.write(Data("finksafe-cli: \(message)\n".utf8))
@@ -54,8 +61,13 @@ func value(_ name: String) -> String? {
     return found
 }
 
+#if os(Linux)
+let passwordFromStdin = [flag("--password-stdin"), flag("--stdin")].contains(true)
+#else
 let passwordFromStdin = flag("--password-stdin")
+#endif
 
+#if !os(Linux)
 // MARK: broker
 
 func brokerAddress() -> (String, UInt16) {
@@ -144,9 +156,13 @@ func admin(_ action: String, _ params: [String: Any] = [:], timeout: Int = 60) -
     default: fail("unerwartete Antwort")
     }
 }
+#endif
 
 func message(for code: String, detail: String?) -> String {
-    switch code {
+    #if os(Linux)
+    if let text = linuxMessage(for: code) { return text }
+    #endif
+    return switch code {
     case "invalid_host": "Ungültige Adresse – erwartet z. B. mein-mac.tail1234.ts.net (--host)."
     case "invalid_port": "Ungültiger Port."
     case "invalid_ntfy_server": "Ungültiger ntfy-Server (https://…, http nur für localhost)."
@@ -173,7 +189,11 @@ func message(for code: String, detail: String?) -> String {
 // MARK: tailscale
 
 func tailscale(_ arguments: [String]) -> (status: Int32, output: String)? {
+    #if os(Linux)
+    let candidates = ["/usr/bin/tailscale", "/usr/local/bin/tailscale", "/usr/sbin/tailscale"]
+    #else
     let candidates = ["/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"]
+    #endif
     guard let path = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else { return nil }
     let process = Process()
     process.executableURL = URL(fileURLWithPath: path)
@@ -197,6 +217,11 @@ func tailscaleHost() -> String? {
 // MARK: QR code (black on white via ANSI colours, two modules per character row)
 
 func printQR(_ text: String) {
+    #if os(Linux)
+    guard let code = QRCode(text: text) else { return }
+    let width = code.size, height = code.size
+    func dark(_ x: Int, _ y: Int) -> Bool { code.dark(x, y) }
+    #else
     guard let filter = CIFilter(name: "CIQRCodeGenerator") else { return }
     filter.setValue(Data(text.utf8), forKey: "inputMessage")
     filter.setValue("M", forKey: "inputCorrectionLevel")
@@ -207,6 +232,7 @@ func printQR(_ text: String) {
                                   space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return }
     context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
     func dark(_ x: Int, _ y: Int) -> Bool { x >= 0 && y >= 0 && x < width && y < height && pixels[y * width + x] < 128 }
+    #endif
     let quiet = 2
     for y in stride(from: -quiet, to: height + quiet, by: 2) {
         var line = "\u{1B}[30;47m"
@@ -285,6 +311,13 @@ if arguments.first == "sync" {
     exit(0)
 }
 
+#if os(Linux)
+if let first = arguments.first, managementCommands.contains(first) {
+    runManagement()
+    exit(0)
+}
+#endif
+
 guard arguments.first == "remote" else { fail("unbekannter Befehl – finksafe-cli --help", code: 64) }
 arguments.removeFirst()
 let command = arguments.isEmpty ? "status" : arguments.removeFirst()
@@ -324,6 +357,10 @@ case "setup":
     let skipServe = flag("--no-serve")
     guard arguments.isEmpty else { fail("unbekannte Option: \(arguments[0])", code: 64) }
 
+    #if os(Linux)
+    if wantsToken { params["ntfy_token"] = secret("ntfy-Zugangstoken: ") }
+    let answer = admin("setup", params)
+    #else
     var request = params
     request["op"] = "remote_admin"
     request["action"] = "setup"
@@ -339,6 +376,7 @@ case "setup":
         default: fail(message(for: answer["status"] as? String ?? "?", detail: answer["detail"] as? String))
         }
     }
+    #endif
     print("✓ Fernfreigabe gesichert")
     print("  Freigabeseite: \(answer["origin"] as? String ?? "?")")
     print("  ntfy: \(answer["ntfy_server"] as? String ?? "?")  Thema: \(answer["ntfy_topic"] as? String ?? "?")")

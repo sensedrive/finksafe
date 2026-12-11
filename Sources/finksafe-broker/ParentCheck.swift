@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 import Security
 
@@ -47,3 +48,4 @@ enum ParentCheck {
         url.resolvingSymlinksInPath().standardizedFileURL
     }
 }
+#endif

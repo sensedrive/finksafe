@@ -23,7 +23,7 @@ public enum SyncFolder {
     // MARK: identifiers
 
     /// base64url of 12 random bytes.
-    public static func newDeviceID() -> String { Base64URL.encode(randomBytes(12)) }
+    public static func newDeviceID() -> String { SecureRandom.token(12) }
 
     public static func newVaultKey() -> SymmetricKey { SymmetricKey(size: .bits256) }
 
@@ -120,7 +120,7 @@ public enum SyncFolder {
         }
         let ephemeral = P256.KeyAgreement.PrivateKey()
         let shared = try ephemeral.sharedSecretFromKeyAgreement(with: P256.KeyAgreement.PublicKey(rawRepresentation: memberRaw))
-        let nonce = previous.map { vouchNonce($0, keyID: keyID, to: member.id) } ?? randomBytes(12)
+        let nonce = previous.map { vouchNonce($0, keyID: keyID, to: member.id) } ?? SecureRandom.bytes(12)
         let sealed = try ChaChaPoly.seal(
             vaultKey.withUnsafeBytes { Data($0) }, using: envelopeKey(shared, keyID: keyID, to: member.id),
             nonce: ChaChaPoly.Nonce(data: nonce), authenticating: Data((keyID + "|" + member.id).utf8)
@@ -266,11 +266,6 @@ public enum SyncFolder {
         guard let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber,
               size.intValue <= maxFileSize else { return nil }
         return try? Data(contentsOf: url)
-    }
-
-    private static func randomBytes(_ count: Int) -> Data {
-        var generator = SystemRandomNumberGenerator()
-        return Data((0..<count).map { _ in UInt8.random(in: .min ... .max, using: &generator) })
     }
 
     private static func base32(_ data: Data) -> String {

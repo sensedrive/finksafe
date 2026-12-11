@@ -1,4 +1,8 @@
 import Foundation
+#if canImport(FoundationNetworking)
+// URLRequest and friends live here on Linux; re-exported for the broker, tools and tests.
+@_exported import FoundationNetworking
+#endif
 
 public struct HTTPResponse: Sendable {
     public let status: Int
@@ -34,11 +38,15 @@ public final class HardenedHTTP: HTTPTransport, @unchecked Sendable {
         configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         configuration.timeoutIntervalForRequest = timeout
         configuration.timeoutIntervalForResource = timeout
+        #if os(Linux)
+        // No proxy switch in FoundationNetworking; the broker clears the proxy environment of libcurl at start.
+        #else
         configuration.waitsForConnectivity = false
         configuration.connectionProxyDictionary = [
             kCFNetworkProxiesHTTPEnable as String: false,
             kCFNetworkProxiesHTTPSEnable as String: false,
         ]
+        #endif
         session = URLSession(configuration: configuration, delegate: RedirectBlocker(), delegateQueue: nil)
     }
 

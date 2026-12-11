@@ -29,3 +29,30 @@ jobs:
         run: npm run e2e:mocks
       - name: iPhone app (Simulator build)
         run: brew install xcodegen && make ios
+
+  linux:
+    runs-on: ubuntu-latest
+    container: swift:6.1-jammy
+    steps:
+      - uses: actions/checkout@v4
+      - name: Swift version
+        run: swift --version
+      - name: Build (release)
+        run: swift build -c release
+      - name: Unit tests
+        run: swift test
+      - name: Plugin tests
+        run: .build/release/finksafe-plugin-test plugins
+
+  linux-smoke:
+    # Docker on the runner: broker as user finksafe, admin socket, agent approval, encrypted vault file.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Shell scripts
+        run: shellcheck scripts/linux-*.sh scripts/install-linux.sh
+      - name: Smoke test
+        run: scripts/linux-smoke.sh

@@ -5,12 +5,19 @@ import Foundation
 
 let desk = ApprovalDesk(clock: SystemContinuousClock())
 let pushTransport = HardenedHTTP(timeout: 10)
+#if os(Linux)
+/// finksafe-cli approves on the admin socket (Linux); on macOS approvals come from passkeys, iPhones or Touch ID.
+let approvalsByCLI = true
+#else
+let approvalsByCLI = false
+#endif
 
 enum Approver {
     case passkey(String)   // credential name
     case device(String)    // paired iPhone (approval key, Face ID)
     case page              // denial on the approval page (saying no needs no passkey)
     case app
+    case cli(String)       // finksafe-cli user on the admin socket (Linux)
 
     var actor: JSON {
         switch self {
@@ -18,6 +25,7 @@ enum Approver {
         case .device(let name): .object(["kind": .string("app"), "name": .string("iPhone „\(name)“")])
         case .page: .object(["kind": .string("app"), "name": .string("Fernfreigabe (Seite)")])
         case .app: appActor
+        case .cli(let user): .object(["kind": .string("cli"), "name": .string(user)])
         }
     }
 
@@ -27,6 +35,7 @@ enum Approver {
         case .device(let name): "iPhone „\(name)“"
         case .page: "Fernfreigabe"
         case .app: "Touch ID (Anfrage)"
+        case .cli(let user): "finksafe-cli (\(user))"
         }
     }
 }
@@ -69,7 +78,10 @@ func requestAccess(_ request: JSON, actor: JSON, record: (VaultEntry?, String?, 
     }
 
     let data = vault.snapshot()
-    guard let settings = data.remote, !settings.credentials.isEmpty || !settings.devices.isEmpty else {
+    let settings = data.remote
+    // On Linux finksafe-cli (admin socket) can always approve; elsewhere a passkey or a paired iPhone is needed.
+    let approvable = approvalsByCLI || settings.map { !$0.credentials.isEmpty || !$0.devices.isEmpty } ?? false
+    guard approvable else {
         record(nil, nil, "not_configured")
         return statusReply("not_configured")
     }
@@ -116,7 +128,7 @@ func requestAccess(_ request: JSON, actor: JSON, record: (VaultEntry?, String?, 
     record(nil, detail, "pending")
     lastActivity.record("Freigabe angefragt von \(agentName(opened)) (\(ids.count) Einträge)")
     logLine("finksafe-broker", "access request \(opened.id.prefix(6))… for \(ids.count) entries")
-    Task { await pushRequest(opened, settings: settings) }
+    if let settings { Task { await pushRequest(opened, settings: settings) } }
 
     _ = await desk.wait(opened.id, timeout: wait)
     return accessReply(desk.request(opened.id) ?? opened)
@@ -128,7 +140,8 @@ struct ApprovalError: Error {
     let code: String
 }
 
-func approveRequest(_ id: String, by approver: Approver, started: Date = Date()) -> Result<ApprovalDesk.Request, ApprovalError> {
+/// `seconds` overrides the duration the agent asked for (finksafe-cli approve --minutes).
+func approveRequest(_ id: String, by approver: Approver, seconds: Double? = nil, started: Date = Date()) -> Result<ApprovalDesk.Request, ApprovalError> {
     guard let pending = desk.request(id), pending.state == .pending else { return .failure(ApprovalError(code: "not_pending")) }
     let known = Set(vault.snapshot().entries.map(\.id))
     let scope = Set(pending.entries).intersection(known)
@@ -139,10 +152,12 @@ func approveRequest(_ id: String, by approver: Approver, started: Date = Date())
         return .failure(ApprovalError(code: "unknown_entry"))
     }
     guard let resolved = desk.resolve(id, as: .approved) else { return .failure(ApprovalError(code: "not_pending")) }
-    grants.grant(entries: scope, duration: resolved.seconds, source: approver.grantSource)
+    let duration = seconds ?? resolved.seconds
+    grants.grant(entries: scope, duration: duration, source: approver.grantSource)
     lastActivity.record("Freigegeben: \(agentName(resolved)) (\(scope.count) Einträge)")
     logLine("finksafe-broker", "access request \(id.prefix(6))… approved (\(approver.grantSource))")
-    audit.append(actor: approver.actor, action: "approve_request", entry: nil, detail: "\(agentName(resolved)): \(requestSummary(resolved))",
+    let summary = seconds == nil ? requestSummary(resolved) : "\(entryNames(resolved.entries).joined(separator: ", ")) · \(Int(duration / 60)) min"
+    audit.append(actor: approver.actor, action: "approve_request", entry: nil, detail: "\(agentName(resolved)): \(summary)",
                  result: "approved", durationMs: milliseconds(since: started))
     return .success(resolved)
 }
@@ -245,7 +260,7 @@ func remoteStatus() -> [String: JSON] {
 }
 
 /// Control ops of the remote approval; nil = not a remote op.
-func handleRemote(_ op: String, _ request: JSON) -> JSON? {
+func handleRemote(_ op: String, _ request: JSON, actor: JSON = appActor) -> JSON? {
     func text(_ key: String) -> String? { if case .string(let value)? = request[key] { value } else { nil } }
     switch op {
     case "remote_save":
@@ -355,7 +370,13 @@ func handleRemote(_ op: String, _ request: JSON) -> JSON? {
 
     case "approve_request", "deny_request":
         guard let id = text("id") else { return failure("bad_request") }
-        let result = op == "approve_request" ? approveRequest(id, by: .app) : denyRequest(id, by: .app)
+        let approver: Approver = actor == appActor ? .app : .cli(actor["name"]?.text ?? "?")
+        var seconds: Double?
+        if op == "approve_request", case .number(let minutes)? = request["minutes"] {
+            guard (5...60).contains(minutes), minutes == minutes.rounded() else { return failure("invalid_duration") }
+            seconds = minutes * 60
+        }
+        let result = op == "approve_request" ? approveRequest(id, by: approver, seconds: seconds) : denyRequest(id, by: approver)
         switch result {
         case .success: return status()
         case .failure(let problem): return failure(problem.code)

@@ -1,6 +1,5 @@
 import Crypto
 import Foundation
-import Security
 
 /// Append-only audit log. Each line is `<hex HMAC-SHA256> <canonical JSON>`; the HMAC covers the
 /// previous line's HMAC and this line's JSON, keyed with a secret from the vault. Editing, inserting

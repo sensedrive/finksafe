@@ -1,6 +1,5 @@
 import Crypto
 import Foundation
-import Security
 
 public struct VaultEntry: Codable, Sendable, Equatable {
     /// Agent-facing slug; unique within the vault.
@@ -82,9 +81,7 @@ extension Vault {
     public func auditKey() -> SymmetricKey? {
         guard readable else { return nil }
         if let existing = snapshot().auditKey.flatMap({ Data(base64Encoded: $0) }) { return SymmetricKey(data: existing) }
-        var bytes = Data(count: 32)
-        let count = bytes.count
-        _ = bytes.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, count, $0.baseAddress!) }
+        let bytes = SecureRandom.bytes(32)
         let created = try? mutate { data -> Data in
             if let existing = data.auditKey.flatMap({ Data(base64Encoded: $0) }) { return existing }
             data.auditKey = bytes.base64EncodedString()
@@ -101,11 +98,13 @@ public protocol SecretStore: Sendable {
     func remove() throws
 }
 
+#if os(macOS)
 extension KeychainStore: SecretStore {
     public func load() throws -> Data? { try readPassword() }
     public func save(_ data: Data) throws { try store(data) }
     public func remove() throws { try delete(allowUserInteraction: true) }
 }
+#endif
 
 /// In-memory secret store for tests and the plugin test runner.
 public final class MemoryStore: SecretStore, @unchecked Sendable {
@@ -142,6 +141,7 @@ public final class Vault: @unchecked Sendable {
         mutex.withLock {
             do {
                 let raw: Data?
+                #if os(macOS)
                 if allowPrompt, let keychain = store as? KeychainStore {
                     switch keychain.read(allowUserInteraction: true) {
                     case .found(let value): raw = value
@@ -151,6 +151,9 @@ public final class Vault: @unchecked Sendable {
                 } else {
                     raw = try store.load()
                 }
+                #else
+                raw = try store.load()
+                #endif
                 data = try raw.map { try JSONDecoder.vault.decode(VaultData.self, from: $0) } ?? VaultData()
                 readable = true
                 // Re-save after a prompted read so the item belongs to this broker again.
@@ -192,9 +195,7 @@ public final class Vault: @unchecked Sendable {
     public static let agentKeyPrefix = "fsk_"
 
     public func createAgentKey(name: String, entries: [String]?) throws -> (record: StoredAgentKey, secret: String) {
-        var bytes = Data(count: 32)
-        let count = bytes.count
-        _ = bytes.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, count, $0.baseAddress!) }
+        let bytes = SecureRandom.bytes(32)
         let secret = Self.agentKeyPrefix + Base64URL.encode(bytes)
         let record = StoredAgentKey(
             id: "k" + String(Self.hash(secret).prefix(6)), name: name, hash: Self.hash(secret),

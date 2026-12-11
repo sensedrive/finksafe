@@ -2,7 +2,9 @@
 // (which terminates HTTPS). Nothing here grants access without a verified passkey assertion.
 import FinksafeCore
 import Foundation
+#if canImport(Network)
 import Network
+#endif
 
 struct PageResponse {
     var status: Int
@@ -53,7 +55,7 @@ enum ApprovalServer {
 
     // MARK: HTTP/1.1 (one request per connection)
 
-    private static func serve(_ connection: NWConnection) {
+    private static func serve(_ connection: LoopbackConnection) {
         var buffer = Data()
         var answered = false
         connection.start(queue: queue)
@@ -111,7 +113,7 @@ enum ApprovalServer {
         return .request(method: String(requestLine[0]), path: path, headers: headers, body: body)
     }
 
-    private static func send(_ response: PageResponse, on connection: NWConnection) {
+    private static func send(_ response: PageResponse, on connection: LoopbackConnection) {
         let reason = HTTPURLResponse.localizedString(forStatusCode: response.status).capitalized
         var head = "HTTP/1.1 \(response.status) \(reason)\r\n"
         let headers = [
@@ -234,9 +236,7 @@ enum ApprovalServer {
         switch action {
         case "options":
             guard let challenge = desk.enrollmentChallenge(token) else { return .error("not_found", status: 404) }
-            var user = Data(count: 16)
-            let count = user.count
-            _ = user.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, count, $0.baseAddress!) }
+            let user = SecureRandom.bytes(16)
             let shortHost = settings.host.split(separator: ".").first.map(String.init) ?? settings.host
             return .json(["publicKey": .object([
                 "challenge": .string(challenge),

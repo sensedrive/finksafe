@@ -1,4 +1,4 @@
-.PHONY: build test test-plugins e2e e2e-local app install release notarization-setup ios ios-setup testflight register sandbox clean
+.PHONY: build test test-plugins e2e e2e-local app install release notarization-setup ios ios-setup testflight register sandbox linux linux-smoke linux-install-test clean
 
 COMPOSE = docker compose -f docker/compose.yml $(if $(wildcard .env),--env-file .env,)
 
@@ -55,6 +55,16 @@ ios-setup:
 
 testflight:
 	scripts/ios-testflight.sh
+
+# Linux (docs/adr/0005), all in Docker: build + tests, binaries in build/linux/<arch>/
+linux:
+	scripts/linux-build.sh
+
+linux-smoke:
+	scripts/linux-smoke.sh
+
+linux-install-test:
+	scripts/linux-install-test.sh
 
 clean:
 	rm -rf .build build node_modules

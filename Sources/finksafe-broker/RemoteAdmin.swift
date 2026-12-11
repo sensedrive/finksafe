@@ -1,9 +1,12 @@
 // Setting up the Fernfreigabe from a terminal (finksafe-cli) when nobody is at the Mac for Touch ID.
 // Every change needs the macOS login password of this user: an agent with a shell on the Mac does not know it,
 // and whoever knows it can already open the login keychain. Three wrong passwords lock this path until restart.
+// Linux has no password gate: finksafe-cli reaches the same actions over the admin socket (Unix group, ADR 0005).
 import FinksafeCore
 import Foundation
+#if os(macOS)
 import OpenDirectory
+#endif
 
 final class AdminGate: @unchecked Sendable {
     static let maxFailures = 3
@@ -22,6 +25,7 @@ let adminGate = AdminGate()
 /// Test profile only: a fixed password instead of the macOS account (e2e cannot know the real one).
 let testAdminPassword: String? = profile.allowsVaultDeletion ? option("--admin-password") : nil
 
+#if os(macOS)
 func verifyLoginPassword(_ password: String) -> Bool {
     if let testAdminPassword { return password == testAdminPassword }
     guard !password.isEmpty, password.count <= 1024,
@@ -30,16 +34,45 @@ func verifyLoginPassword(_ password: String) -> Bool {
     else { return false }
     return (try? record.verifyPassword(password)) != nil
 }
+#endif
+
+let remoteAdminActions: Set<String> = [
+    "status", "setup", "enroll", "test_push", "delete_passkey", "disable", "pair", "apns", "delete_device",
+    "sync_status", "sync_create", "sync_join", "sync_approve", "sync_remove", "sync_leave", "sync_now",
+]
 
 /// Request-channel op `remote_admin` (see README „Fernfreigabe per Terminal“).
 func remoteAdmin(_ request: JSON, record: (VaultEntry?, String?, String) -> Void) async -> JSON {
-    guard case .string(let action)? = request["action"],
-          ["status", "setup", "enroll", "test_push", "delete_passkey", "disable", "pair", "apns", "delete_device",
-           "sync_status", "sync_create", "sync_join", "sync_approve", "sync_remove", "sync_leave", "sync_now"].contains(action) else {
+    guard case .string(let action)? = request["action"], remoteAdminActions.contains(action) else {
         record(nil, "unbekannte Aktion", "invalid_request")
         return statusReply("invalid_request")
     }
+    #if os(macOS)
+    // The status queries need no password.
+    if action != "sync_status", action != "status" {
+        guard !adminGate.blocked else {
+            record(nil, action, "blocked")
+            return statusReply("blocked")
+        }
+        guard case .string(let password)? = request["password"], verifyLoginPassword(password) else {
+            let left = adminGate.fail()
+            try? await Task.sleep(for: .seconds(1))
+            logLine("finksafe-broker", "remote_admin: wrong password (\(left) attempts left)")
+            record(nil, action, "denied")
+            return .object(["status": .string("denied"), "attempts_left": .number(Double(left))])
+        }
+        adminGate.succeed()
+    }
+    return await remoteAdminAction(action, request, actor: appActor, record: record)
+    #else
+    // Linux: the request channel belongs to agents; finksafe-cli uses the admin socket.
+    record(nil, action, "invalid_request")
+    return statusReply("invalid_request")
+    #endif
+}
 
+/// A `remote_admin` action behind its gate: the login password (macOS) or the admin socket peer check (Linux).
+func remoteAdminAction(_ action: String, _ request: JSON, actor: JSON, record: (VaultEntry?, String?, String) -> Void) async -> JSON {
     if action == "sync_status" {
         // Names, fingerprints, folder – no keys.
         record(nil, "sync_status", "ok")
@@ -67,23 +100,10 @@ func remoteAdmin(_ request: JSON, record: (VaultEntry?, String?, String) -> Void
         ])
     }
 
-    guard !adminGate.blocked else {
-        record(nil, action, "blocked")
-        return statusReply("blocked")
-    }
-    guard case .string(let password)? = request["password"], verifyLoginPassword(password) else {
-        let left = adminGate.fail()
-        try? await Task.sleep(for: .seconds(1))
-        logLine("finksafe-broker", "remote_admin: wrong password (\(left) attempts left)")
-        record(nil, action, "denied")
-        return .object(["status": .string("denied"), "attempts_left": .number(Double(left))])
-    }
-    adminGate.succeed()
-
     func run(_ op: String, _ params: [String: JSON] = [:]) -> JSON {
         var object = params
         object["op"] = .string(op)
-        return handle(.object(object))
+        return handle(.object(object), actor: actor)
     }
     func outcome(_ reply: JSON, _ extra: (JSON) -> [String: JSON] = { _ in [:] }) -> JSON {
         if case .bool(false)? = reply["ok"] {

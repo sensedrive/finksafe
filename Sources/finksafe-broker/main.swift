@@ -1,12 +1,17 @@
 // finksafe-broker: the only process that reads the vault (passwords, tokens, TOTP seeds, passkeys).
-// Control channel: stdin/stdout from the launching app. Request channel: TCP 127.0.0.1 for the MCP server.
-// Protocols: see README ("Protokolle").
+// Control channel: stdin/stdout from the launching app (macOS) or the admin socket for finksafe-cli (Linux, headless).
+// Request channel: TCP 127.0.0.1 for the MCP server. Protocols: see README ("Protokolle").
 import FinksafeCore
 import Foundation
+#if canImport(Network)
 import Network
+#endif
 
 signal(SIGPIPE, SIG_IGN)
 setvbuf(stdout, nil, _IOLBF, 0)
+#if os(Linux)
+prepareLinuxProcess()
+#endif
 
 func fail(_ message: String, code: Int32) -> Never {
     logLine("finksafe-broker", message)
@@ -32,10 +37,12 @@ default:
     fail("unknown profile", code: 64)
 }
 
+#if os(macOS)
 if profile.verifiesParent {
     guard ParentCheck.parentIsFinksafeApp() else { fail("refusing to start: not launched by the signed Finksafe app", code: 78) }
     guard ParentCheck.ownBundleIsIntact() else { fail("refusing to start: app bundle signature invalid (plugins modified?)", code: 78) }
 }
+#endif
 
 let plugins: [String: Plugin]
 do {
@@ -45,14 +52,26 @@ do {
 }
 
 let grants = GrantController(clock: SystemContinuousClock())
-let vault = Vault(store: KeychainStore(service: profile.vaultService, account: profile.vaultAccount))
+let vault = Vault(store: { () -> SecretStore in
+    #if os(macOS)
+    return KeychainStore(service: profile.vaultService, account: profile.vaultAccount)
+    #else
+    return linuxVaultStore()
+    #endif
+}())
 let engine = PluginEngine(plugins: plugins, vault: vault, transport: HardenedHTTP(timeout: 30))
 let lastActivity = LastActivity()
 let maxRequestBytes = 8 * 1024 * 1024
 
-let auditFile: URL = profile.allowsVaultDeletion
-    ? URL(fileURLWithPath: option("--audit-file") ?? NSTemporaryDirectory() + "finksafe-\(profile.vaultAccount)-audit.jsonl")
-    : FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Finksafe/audit.jsonl")
+let auditFile: URL = {
+    #if os(macOS)
+    return profile.allowsVaultDeletion
+        ? URL(fileURLWithPath: option("--audit-file") ?? NSTemporaryDirectory() + "finksafe-\(profile.vaultAccount)-audit.jsonl")
+        : FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Finksafe/audit.jsonl")
+    #else
+    return stateDirectory.appendingPathComponent("audit.jsonl")
+    #endif
+}()
 let audit = AuditLog(file: auditFile, key: { vault.auditKey() })
 let appActor: JSON = .object(["kind": .string("app"), "name": .string("Finksafe-App")])
 
@@ -77,10 +96,17 @@ func agentActor(_ request: JSON) -> JSON {
     var process: JSON = .null
     if via == "local", case .number(let number)? = info?["pid"], number > 1, number < 1e7 {
         pid = .number(number)
+        #if os(macOS)
         var buffer = [CChar](repeating: 0, count: 4096)
         if proc_pidpath(pid_t(number), &buffer, UInt32(buffer.count)) > 0 {
             process = .string(URL(fileURLWithPath: String(cString: buffer)).lastPathComponent)
         }
+        #else
+        // Readable only for processes of the same user (agents run under other users: stays null).
+        if let path = try? FileManager.default.destinationOfSymbolicLink(atPath: "/proc/\(Int(number))/exe") {
+            process = .string(URL(fileURLWithPath: path).lastPathComponent)
+        }
+        #endif
     }
     return .object([
         "kind": .string("agent"), "name": .string(name ?? client?.components(separatedBy: " ").first ?? "unbekannter Agent"),
@@ -218,7 +244,7 @@ func answer(_ request: JSON) async -> JSON {
 }
 
 let serverQueue = DispatchQueue(label: "broker.server")
-let listener: NWListener
+let listener: LoopbackListener
 do {
     listener = try Loopback.listener(port: profile.brokerPort)
 } catch {
@@ -361,7 +387,8 @@ func entryAndField(_ request: JSON, type: FieldType) -> (VaultEntry, PluginField
     return (entry, field)
 }
 
-func handle(_ request: JSON) -> JSON {
+/// One control op. `actor` is the app (stdin, macOS) or the user of finksafe-cli (admin socket, Linux).
+func handle(_ request: JSON, actor: JSON = appActor) -> JSON {
     guard case .string(let op)? = request["op"] else { return failure("bad_request") }
     switch op {
     case "status":
@@ -536,9 +563,10 @@ func handle(_ request: JSON) -> JSON {
             guard wanted.count == ids.count, wanted.isSubset(of: known), !wanted.isEmpty else { return failure("unknown_entry") }
             scope = wanted
         }
+        let source = actor == appActor ? "Touch ID" : "finksafe-cli (\(actor["name"]?.text ?? "?"))"
         guard seconds <= GrantController.maximumDuration,
-              let grant = grants.grant(entries: scope, duration: seconds, source: "Touch ID") else { return failure("invalid_duration") }
-        lastActivity.record("Freigabe per Touch ID (\(scope.map { "\($0.count) Einträge" } ?? "alle"))")
+              let grant = grants.grant(entries: scope, duration: seconds, source: source) else { return failure("invalid_duration") }
+        lastActivity.record("Freigabe per \(source) (\(scope.map { "\($0.count) Einträge" } ?? "alle"))")
         logLine("finksafe-broker", "granted \(grant.id) for \(Int(grant.expiresAt - SystemContinuousClock().now()))s, \(scope.map { "\($0.count) entries" } ?? "all entries")")
         return status()
 
@@ -591,12 +619,12 @@ func handle(_ request: JSON) -> JSON {
         }
 
     default:
-        return handleRemote(op, request) ?? handleSync(op, request) ?? failure("unknown_op")
+        return handleRemote(op, request, actor: actor) ?? handleSync(op, request) ?? failure("unknown_op")
     }
 }
 
 /// App actions in the audit log; names come from the vault state before the action (deletions).
-func auditAppAction(_ request: JSON, _ response: JSON, before: VaultData, started: Date) {
+func auditAppAction(_ request: JSON, _ response: JSON, before: VaultData, started: Date, actor: JSON = appActor) {
     // Approvals and denials write their own records (with the requesting agent).
     guard case .string(let op)? = request["op"], !["status", "audit_log", "delete_vault", "approve_request", "deny_request", "sync_status"].contains(op) else { return }
     let after = vault.snapshot()
@@ -663,33 +691,43 @@ func auditAppAction(_ request: JSON, _ response: JSON, before: VaultData, starte
     } else {
         result = "ok"
     }
-    audit.append(actor: appActor, action: op, entry: target, detail: detail, result: result, durationMs: milliseconds(since: started))
+    audit.append(actor: actor, action: op, entry: target, detail: detail, result: result, durationMs: milliseconds(since: started))
 }
 
-let controlThread = Thread {
+/// A control request as the app (or finksafe-cli) sends it: handled, audited, synced, `id` echoed.
+func control(_ request: JSON, actor: JSON) -> JSON {
+    let started = Date()
+    let before = vault.snapshot()
+    var response = handle(request, actor: actor)
+    auditAppAction(request, response, before: before, started: started, actor: actor)
+    if case .string(let op)? = request["op"], syncTriggeringOps.contains(op), response["ok"] != .bool(false) { scheduleSync(op) }
+    if case .object(var object) = response, let id = request["id"] {
+        object["id"] = id
+        response = .object(object)
+    }
+    return response
+}
+
+#if os(Linux)
+// Headless: no app, no stdin channel. finksafe-cli manages the broker over the admin socket.
+AdminSocket.start(path: adminSocketPath, group: adminGroup)
+logLine("finksafe-broker", "ready, admin socket \(adminSocketPath) (group \(adminGroup))")
+#else
+Thread {
     while let line = readLine(strippingNewline: true) {
         guard let request = JSON(data: Data(line.utf8)), case .object = request else {
             reply(failure("bad_request"))
             continue
         }
-        let started = Date()
-        let before = vault.snapshot()
-        var response = handle(request)
-        auditAppAction(request, response, before: before, started: started)
-        if case .string(let op)? = request["op"], syncTriggeringOps.contains(op), response["ok"] != .bool(false) { scheduleSync(op) }
-        if case .object(var object) = response, let id = request["id"] {
-            object["id"] = id
-            response = .object(object)
-        }
-        reply(response)
+        reply(control(request, actor: appActor))
     }
     // The app closed the pipe (quit or crash): no grant may outlive it.
     logLine("finksafe-broker", "control channel closed, exiting")
     exit(0)
-}
-controlThread.start()
+}.start()
 
 reply(.object(["event": .string("ready"), "profile": .string(profile.name), "port": .number(Double(profile.brokerPort))]))
+#endif
 dispatchMain()
 
 final class LastActivity: @unchecked Sendable {

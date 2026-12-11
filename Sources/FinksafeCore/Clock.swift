@@ -5,12 +5,18 @@ public protocol MonotonicClock: Sendable {
     func now() -> Double
 }
 
-/// `CLOCK_MONOTONIC` on Darwin keeps counting while the Mac sleeps and ignores
+/// `CLOCK_MONOTONIC` on Darwin (`CLOCK_BOOTTIME` on Linux) keeps counting while the machine sleeps and ignores
 /// wall-clock changes, so a grant window cannot be paused or stretched.
 public struct SystemContinuousClock: MonotonicClock {
     public init() {}
     public func now() -> Double {
+        #if os(Linux)
+        var spec = timespec()
+        clock_gettime(CLOCK_BOOTTIME, &spec)
+        return Double(spec.tv_sec) + Double(spec.tv_nsec) / 1_000_000_000
+        #else
         Double(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1_000_000_000
+        #endif
     }
 }
 

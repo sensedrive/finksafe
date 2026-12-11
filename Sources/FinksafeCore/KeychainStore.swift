@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 import Security
 
@@ -102,3 +103,4 @@ public struct KeychainStore: Sendable {
         return body()
     }
 }
+#endif

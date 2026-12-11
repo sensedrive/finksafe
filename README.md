@@ -91,6 +91,95 @@ Zeitstempel, führt Unit- und Plugin-Tests aus, notarisiert, heftet das Ticket a
 (`spctl`), packt `Finksafe-0.3.0.zip` samt `.sha256`, committet, taggt, pusht und legt die GitHub-Release an.
 Schlägt ein Schritt fehl, bleibt die Version unverändert.
 
+## Linux
+
+Auf Linux gibt es keine App: Der Broker läuft als systemd-Dienst unter dem Systembenutzer `finksafe`
+([ADR 0005](docs/adr/0005-linux-als-dienst-unter-eigenem-benutzer.md)). Der Tresor ist die Datei
+`/var/lib/finksafe/vault.fsv` (0600, ChaCha20-Poly1305); ihr Schlüssel liegt mit `systemd-creds` verschlüsselt in
+`/etc/finksafe/vault-key.cred` – gebunden an das TPM2 des Rechners, ohne TPM an den Rechnerschlüssel von systemd.
+Agenten laufen unter anderen Benutzern und erreichen nur den Anfrageport (MCP). Verwaltet wird mit `finksafe-cli`
+über den Unix-Socket `/run/finksafe/admin.sock`, den nur root und Mitglieder der Gruppe `finksafe-admin` benutzen
+dürfen (der Broker prüft bei jeder Verbindung, wer am anderen Ende ist). Ein Passwort gibt es dort nicht: Die
+Unix-Gruppe ist die Grenze.
+
+Voraussetzungen: systemd ≥ 250 (Debian 12, Ubuntu 24.04, Fedora 36 und neuer), `libcurl` (Paket `libcurl4` bzw.
+`libcurl`), Node 22+ für den MCP-Server der Agenten.
+
+```sh
+make linux                                   # auf einem Rechner mit Docker: baut build/linux/<arch>/ und testet
+sudo scripts/install-linux.sh                # auf dem Linux-Rechner: baut mit lokalem Swift oder nimmt build/linux/<arch>/
+sudo scripts/install-linux.sh --bin-dir DIR  # fertige Binaries (finksafe-broker, finksafe-cli)
+sudo scripts/install-linux.sh --uninstall    # Dienst und Programme weg; Tresor und Schlüssel bleiben (--purge löscht sie)
+```
+
+Das Skript legt `finksafe-broker` und `finksafe-cli` nach `/usr/local/bin`, Plugins und MCP-Server nach
+`/usr/local/share/finksafe`, den Benutzer `finksafe` und die Gruppe `finksafe-admin` an, fragt, ob der aufrufende
+Benutzer in die Gruppe soll (gilt nach dem nächsten Anmelden), erzeugt den Tresorschlüssel (32 Zufallsbytes direkt in
+`systemd-creds`, nie auf dem Bildschirm) und startet `finksafe.service` (`packaging/linux/finksafe.service`:
+`ProtectSystem=strict`, `ProtectHome=yes`, `NoNewPrivileges`, keine Capabilities, `MemoryDenyWriteExecute` …).
+Status: `systemctl status finksafe`, Protokoll: `journalctl -u finksafe`.
+
+Ohne den Rechner (bzw. sein TPM) ist der Tresor nicht lesbar. Eine zweite Kopie entsteht über die
+Tresor-Synchronisation (unten).
+
+### Verwalten mit finksafe-cli
+
+```sh
+finksafe-cli status
+finksafe-cli plugins
+finksafe-cli entry add hetzner-cloud --name "Hetzner Prod" --secret token   # Token wird verdeckt abgefragt
+finksafe-cli entry add payload --name "CMS" --field url=https://cms.example.ch --field email=bot@example.ch
+finksafe-cli entry list | show <id> | edit <id> --name "…" --secret password | delete <id>
+finksafe-cli key create buzz --entries hetzner-prod                          # zeigt den Agentenschlüssel einmal
+finksafe-cli key list | revoke <id>
+finksafe-cli requests                                                        # offene Anfragen der Agenten
+finksafe-cli approve <anfrage-id> [--minutes 5..60] | deny <anfrage-id>
+finksafe-cli grants | lock
+finksafe-cli audit --limit 50
+```
+
+Geheimnisse nimmt `finksafe-cli` nie als Argument (Prozessliste, Shell-Verlauf): `--secret <feld>` fragt verdeckt,
+mit `--stdin` kommt je Geheimnis eine Zeile von stdin. Pflichtfelder, die geheim sind, fragt `entry add` von selbst ab.
+`entry show` zeigt nur nicht geheime Felder, Geheimnisse als `••••`; Werte auslesen (`copy_secret`, `totp_code`) geht
+über den Socket nicht. `FINKSAFE_ADMIN_SOCKET` setzt einen anderen Socket.
+
+### Agenten und Freigaben
+
+Agenten bekommen denselben MCP-Server wie auf dem Mac, mit ihrem Agentenschlüssel:
+
+```json
+{ "mcpServers": { "finksafe": {
+  "command": "node", "args": ["/usr/local/share/finksafe/mcp/finksafe-mcp.mjs"],
+  "env": { "FINKSAFE_AGENT_KEY": "fsk_…" } } } }
+```
+
+Freigeben lässt sich auf drei Wegen: mit `unlock` und dem Agentenschlüssel (für dessen Einträge), mit
+`finksafe-cli approve`, wenn ein Agent per `request_access` fragt (auf Linux auch ohne eingerichtete Fernfreigabe),
+oder unterwegs per iPhone-App bzw. Passkey-Seite. Dafür wie auf dem Mac `finksafe-cli remote setup` (setzt
+`tailscale serve` für die Freigabeseite auf 127.0.0.1:47125), dann `finksafe-cli remote pair` bzw. `remote enroll` –
+der QR-Code erscheint im Terminal. Apple-Push spricht der Broker direkt per HTTP/2 an (libcurl mit nghttp2).
+
+### Synchronisation mit Syncthing
+
+Der Dienst sieht nur Ordner, die ihm freigegeben sind. Den Syncthing-Ordner bei der Installation angeben:
+
+```sh
+sudo scripts/install-linux.sh --sync-folder /srv/finksafe-sync
+finksafe-cli sync create /srv/finksafe-sync      # neuer Verbund – oder: sync join, dann am Mac zulassen
+finksafe-cli sync status | approve <id> | remove <id> | now | leave
+```
+
+Das Skript gibt dem Dienst den Ordner per Drop-in frei (`ReadWritePaths=`, unter `/home` mit `ProtectHome=tmpfs` und
+`BindPaths=`) und dem Benutzer `finksafe` Lese- und Schreibrechte per ACL. Der Ordner muss vorher existieren.
+
+### Tests (Docker)
+
+```sh
+make linux               # swift build -c release + swift test + Plugin-Tests im Container swift:6.1-jammy
+make linux-smoke         # Broker als Benutzer finksafe, finksafe-cli als root/Gruppenmitglied/Fremder, Agent, Freigabe, Tresordatei
+make linux-install-test  # install-linux.sh mit echtem systemd (Ubuntu 24.04): Dienst, systemd-creds, Sync-Ordner, Deinstallation
+```
+
 ## Mitgelieferte Plugins
 
 | Plugin | Felder | Anmeldung | Agent erreicht |

@@ -1,0 +1,51 @@
+# Finksafe broker as a system service (docs/adr/0005). Installed by scripts/install-linux.sh.
+# Agents run under other users and reach only the request channel (127.0.0.1:47123, MCP server); root and members of
+# the group finksafe-admin manage it with finksafe-cli over /run/finksafe/admin.sock.
+[Unit]
+Description=Finksafe – Zugangsdaten für Agenten, ohne dass sie sie sehen
+Documentation=https://github.com/sensedrive/finksafe#linux
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/finksafe-broker
+User=finksafe
+Group=finksafe
+# Lets the broker hand the admin socket to this group.
+SupplementaryGroups=finksafe-admin
+# 32-byte vault key, encrypted with systemd-creds (TPM2 and/or host key); plaintext only in $CREDENTIALS_DIRECTORY.
+LoadCredentialEncrypted=vault-key:/etc/finksafe/vault-key.cred
+StateDirectory=finksafe
+StateDirectoryMode=0700
+RuntimeDirectory=finksafe
+RuntimeDirectoryMode=0755
+UMask=0077
+Restart=on-failure
+RestartSec=5
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+# A sync folder (Syncthing) comes in through a drop-in: finksafe.service.d/sync-folder.conf (ReadWritePaths=/BindPaths=).
+
+[Install]
+WantedBy=multi-user.target

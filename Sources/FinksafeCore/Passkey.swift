@@ -1,6 +1,5 @@
 import Crypto
 import Foundation
-import Security
 
 /// A passkey Finksafe holds for one site (ES256 / P-256). The private key never leaves the vault.
 public struct StoredPasskey: Codable, Sendable, Equatable {
@@ -35,9 +34,7 @@ public enum Passkeys {
         }()
 
         let key = P256.Signing.PrivateKey()
-        var credentialID = Data(count: 32)
-        let count = credentialID.count
-        _ = credentialID.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, count, $0.baseAddress!) }
+        let credentialID = SecureRandom.bytes(32)
 
         let clientData = clientDataJSON(type: "webauthn.create", challenge: challenge, origin: origin)
         let publicKey = key.publicKey.rawRepresentation // x || y

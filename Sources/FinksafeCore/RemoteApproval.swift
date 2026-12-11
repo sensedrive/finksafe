@@ -1,5 +1,4 @@
 import Foundation
-import Security
 
 /// A passkey enrolled for Fernfreigabe (the relying-party side: public key only).
 public struct RemoteCredential: Codable, Sendable, Equatable {
@@ -110,15 +109,4 @@ public struct RemoteSettings: Codable, Sendable, Equatable {
             (0x41...0x5a).contains($0) || (0x61...0x7a).contains($0) || (0x30...0x39).contains($0) || $0 == 0x5f || $0 == 0x2d
         }
     }
-}
-
-enum SecureRandom {
-    static func bytes(_ count: Int) -> Data {
-        var data = Data(count: count)
-        _ = data.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, count, $0.baseAddress!) }
-        return data
-    }
-
-    /// base64url of `count` random bytes.
-    static func token(_ count: Int = 16) -> String { Base64URL.encode(bytes(count)) }
 }
