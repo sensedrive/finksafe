@@ -70,8 +70,9 @@ Seitenleiste „Update x.y.z verfügbar“ mit Release-Notes, „Herunterladen�
   Tresor lesbar, und eine untergeschobene App wird nicht installiert),
 - dass die Version im Archiv zur Release passt.
 
-Releases sind mit **Developer ID** signiert und von Apple **notarisiert**: Ein Download aus GitHub startet ohne
-Gatekeeper-Warnung. Selbst gebaute Installationen nehmen keine Updates fremder Teams an – das ist Absicht.
+Releases ab 0.3.0 sind mit **Developer ID** signiert und von Apple **notarisiert**: Ein Download aus GitHub startet
+ohne Gatekeeper-Warnung. 0.2.x ist nur mit dem Apple-Development-Zertifikat signiert und wird auf fremden Macs
+blockiert. Selbst gebaute Installationen nehmen keine Updates fremder Teams an – das ist Absicht.
 
 **Release erstellen** (Maintainer, sauberer Arbeitsstand, `gh` angemeldet). Einmalig pro Mac:
 
