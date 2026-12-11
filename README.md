@@ -226,8 +226,8 @@ Für den Ernstfall (ein Agent macht Unsinn, ein Gerät ist verloren): Der Not-Au
 Verbunds, bis ein Mensch ihn aufhebt ([ADR 0009](docs/adr/0009-not-aus-gilt-im-ganzen-verbund.md)). Anders als „Jetzt
 sperren“ kann sich danach kein Agent wieder freigeben, auch nicht mit seinem Agentenschlüssel.
 
-- **Auslösen** dürfen nur Menschen: auf Linux `finksafe-cli notaus trigger` (Admin-Socket, Rückfrage; `--yes` ohne).
-  Über MCP gibt es keinen Weg; `lock` bleibt, wie es ist. Auslösen, während er schon aktiv ist, ändert nichts.
+- **Auslösen** dürfen nur Menschen: auf Linux `finksafe-cli notaus trigger` (Admin-Socket, Rückfrage; `--yes` ohne),
+  das gekoppelte iPhone mit der Aktion `notaus` (Geräteschlüssel, ohne Face ID). Über MCP gibt es keinen Weg; `lock` bleibt, wie es ist. Auslösen, während er schon aktiv ist, ändert nichts.
 - **Sofort** enden auf der Instanz alle Freigaben, zwischengespeicherten Sitzungen und laufenden Anfragen; offene
   Freigabe-Anfragen werden abgelehnt, ein wartender Agent bekommt `emergency_stop`.
 - **Solange er aktiv ist,** weist die Instanz `unlock`, `request_access` (ohne Anfrage, ohne Push), `request`,
@@ -239,7 +239,14 @@ sperren“ kann sich danach kein Agent wieder freigeben, auch nicht mit seinem A
   bestätigt ihn mit `notaus_ack` in ihrer Gerätedatei. Gleiche Version von „aktiv“ und „nicht aktiv“ ergibt „aktiv“;
   ein entferntes Gerät kann ihn weder auslösen noch aufheben. Instanzen mit einer Version ohne Not-Aus befolgen ihn
   nicht und bleiben „noch nicht erreicht“ – alle Instanzen eines Verbunds aktualisieren.
-- **Aufheben** gilt für den ganzen Verbund: auf Linux `finksafe-cli notaus lift` (Rückfrage). Aufheben öffnet nichts;
+- **Direkt im Tailnet** ([ADR 0010](docs/adr/0010-not-aus-direkt-ueber-das-tailnet.md)): Ändert ein Mensch den
+  Zustand auf einer Instanz, schickt ihr Broker ihn sofort an die Freigabeseite jeder anderen Instanz, deren Adresse
+  (`device.origin`, also mit eingerichteter Fernfreigabe) im Sync-Ordner steht – alle gleichzeitig, je höchstens
+  5 Sekunden, ohne Wiederholen – und gleicht danach ab. Beglaubigt ist er mit dem Tresorschlüssel des Verbunds; ein
+  Stand, der so oder über den Abgleich ankommt, wird nicht weitergeschickt. Wer nicht antwortet, bekommt ihn über den
+  Sync-Ordner.
+- **Aufheben** gilt für den ganzen Verbund: auf Linux `finksafe-cli notaus lift` (Rückfrage), auf dem iPhone mit der
+  Aktion `notaus_lift` (Freigabeschlüssel, also nur mit Face ID; mit dem Geräteschlüssel `wrong_key`). Aufheben öffnet nichts;
   danach ist jede Instanz gesperrt wie nach einem Neustart.
 - **Anzeigen:** `finksafe-cli notaus` zeigt Zeit, auslösendes Gerät („laut <Gerät>“) und je Instanz „bestätigt“ oder
   „noch nicht erreicht“; auf dem Mac ohne Passwort, auslösen und aufheben dort in der App. `finksafe-cli status` nennt
@@ -314,6 +321,8 @@ du willst – beides bleibt als Weg ohne App:
 - Push direkt von Apple (APNs, vom Mac gesendet), „Freigeben“ und „Ablehnen“ direkt in der Mitteilung;
 - offene Anfragen, laufende Freigaben mit Restzeit, alle Einträge, letzte Aktivität;
 - „Alles sperren“ und Einträge selbst freigeben (5–60 Minuten);
+- Not-Aus auslösen und mit Face ID aufheben; `status` liefert ihn samt Instanzen und deren Adressen, damit das iPhone
+  die anderen Instanzen auch ohne seinen Mac erreicht (sie kennen es über den Sync-Datensatz `remote_device`);
 - Befehle der Agenten ansehen und bestätigen (einmal oder „merken“, mit Face ID);
 - Tab „Tresor“: der synchronisierte Tresor (siehe [Synchronisation](#synchronisation)), Werte kopieren mit Face ID.
 
@@ -737,7 +746,15 @@ Liegt `.env.agent` vor, lässt sie zusätzlich Claude Code im Container `list_en
 
 **Freigabeseite** (HTTP 127.0.0.1:47125, im Tailnet per `tailscale serve` auf :47124): `GET /r/<id>` (Freigabe oder
 Befehl), `POST /r/<id>/options|approve|deny` (`approve` mit `"remember": true` merkt einen Befehl),
-`GET /enroll/<token>`, `POST /enroll/<token>/options|finish`, `POST /api/pair|challenge|call` (iPhone-App, signiert).
+`GET /enroll/<token>`, `POST /enroll/<token>/options|finish`, `POST /api/pair|challenge|call` (iPhone-App, signiert;
+Aktionen `status`, `deny`, `lock`, `notaus`, `update_token`, `unpair` mit dem Geräteschlüssel, `approve`, `grant`,
+`notaus_lift` mit dem Freigabeschlüssel; `status` enthält `notaus` wie der Steuerkanal, `notaus` und `notaus_lift`
+antworten mit `triggered` bzw. `lifted` und `notaus`).
+`POST /api/notaus` (Not-Aus von Instanz zu Instanz, ADR 0010): `{"v":1,"key_id","box"}` – der Datensatz
+`notaus/verbund`, ChaChaPoly mit dem Tresorschlüssel `key_id`, zusätzliche Daten `finksafe-notaus-v1|<key_id>`;
+Antwort `{"status":"ok","device","version"}` mit der Gerätekennung des Empfängers und der Version, die er jetzt hält.
+Lässt sich die Nachricht nicht mit einem Tresorschlüssel des Verbunds öffnen (oder nur mit einem, den ein entferntes
+Gerät hält): 403, kein Eintrag im Protokoll. Ein älterer Stand verliert nach Version.
 
 **Steuerkanal** (App ↔ Broker, stdin/stdout, JSON-Zeilen, Antworten in Reihenfolge; auf Linux dieselben Ops über
 `/run/finksafe/admin.sock`, ohne `copy_secret`, `totp_code`, `delete_vault`): `status`, `save_entry`,

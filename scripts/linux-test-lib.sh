@@ -31,10 +31,10 @@ exit_code() { # expected code, command…
 }
 
 # Request channel (what the MCP server sends). JSON comes on stdin, so the agent key is never a process argument.
-agent() { # JSON request → JSON reply
+agent() { # [port] – JSON request → JSON reply (default port 47123)
   python3 -c '
 import socket, sys
-s = socket.create_connection(("127.0.0.1", 47123), timeout=30)
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1]) if len(sys.argv) > 1 else 47123), timeout=30)
 s.sendall(sys.stdin.buffer.read() + b"\n")
 data = b""
 while b"\n" not in data:
@@ -42,7 +42,7 @@ while b"\n" not in data:
     if not chunk:
         break
     data += chunk
-sys.stdout.write(data.split(b"\n")[0].decode())'
+sys.stdout.write(data.split(b"\n")[0].decode())' "$@"
 }
 
 field() { # JSON on stdin, dotted path → value

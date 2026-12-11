@@ -118,7 +118,7 @@ public struct SyncStatus: Sendable, Equatable {
 
 /// Vault sync over a shared folder (ADR 0003). Never holds the vault lock during file IO; thread-safe.
 public final class SyncEngine: @unchecked Sendable {
-    private let vault: Vault
+    let vault: Vault
     private let mutex = NSLock()
     /// Per process: device → written of its last read document.
     private var lastSeen: [String: Date]?
@@ -655,7 +655,7 @@ public final class SyncEngine: @unchecked Sendable {
         }
     }
 
-    private static func vaultKeys(_ state: SyncState) -> [String: SymmetricKey] {
+    static func vaultKeys(_ state: SyncState) -> [String: SymmetricKey] {
         state.vaultKeys.compactMapValues { Data(base64Encoded: $0).map { SymmetricKey(data: $0) } }
     }
 
