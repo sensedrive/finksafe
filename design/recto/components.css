@@ -1,0 +1,179 @@
+/*
+ * Bausteine der Seiten unter pages/. Farben nur über die Tokens aus theme.css.
+ */
+
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body { font-family: var(--fs-font); color: var(--fs-label); -webkit-font-smoothing: antialiased; }
+svg.icon { width: 1em; height: 1em; fill: currentColor; flex: none; vertical-align: -0.125em; }
+.secondary { color: var(--fs-label-secondary); }
+.ok { color: var(--fs-status-ok); }
+.warning { color: var(--fs-status-warning); }
+.error { color: var(--fs-status-error); }
+
+/* ---------- iPhone (390 × 844) ---------- */
+
+.ios { width: 390px; height: 844px; position: relative; overflow: hidden; background: var(--fs-ios-background); font-size: 17px; }
+.ios-statusbar { height: 54px; display: flex; align-items: center; justify-content: space-between; padding: 14px 32px 0 40px; font-size: 17px; font-weight: 600; }
+.ios-statusbar .levels { display: flex; gap: 6px; align-items: center; font-size: 13px; }
+.ios-statusbar .battery { width: 25px; height: 12px; border: 1.5px solid var(--fs-label); border-radius: 4px; position: relative; opacity: 0.9; }
+.ios-statusbar .battery::after { content: ""; position: absolute; inset: 1.5px; right: 5px; background: var(--fs-label); border-radius: 1.5px; }
+.ios-toolbar { height: 44px; display: flex; align-items: center; justify-content: space-between; padding: 0 16px; color: var(--fs-accent); font-size: 22px; }
+.ios-toolbar.disabled-plus .plus { color: var(--fs-label-tertiary); }
+.ios-largetitle { font-size: 34px; font-weight: 700; padding: 2px 20px 8px; letter-spacing: 0.01em; }
+.ios-scroll { position: absolute; top: 54px; bottom: 83px; left: 0; right: 0; overflow: hidden; }
+.ios-section { margin: 0 16px 22px; }
+.ios-section-header { font-size: 13px; color: var(--fs-label-secondary); padding: 0 16px 7px; text-transform: uppercase; letter-spacing: 0.02em; }
+.ios-section-header.plain { text-transform: none; letter-spacing: 0; display: flex; gap: 6px; align-items: center; }
+.ios-section-footer { font-size: 13px; color: var(--fs-label-secondary); padding: 7px 16px 0; line-height: 1.35; }
+.ios-group { background: var(--fs-ios-surface); border-radius: var(--fs-radius-ios-cell); overflow: hidden; }
+.ios-cell { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 10px 16px; position: relative; }
+.ios-cell + .ios-cell::before { content: ""; position: absolute; top: 0; left: 16px; right: 0; height: 0.5px; background: var(--fs-separator); }
+.ios-cell .grow { flex: 1; min-width: 0; }
+.ios-cell .title { font-size: 15px; font-weight: 500; }
+.ios-cell .sub { font-size: 12px; color: var(--fs-label-secondary); margin-top: 2px; }
+.ios-cell.center { justify-content: center; font-weight: 600; }
+.ios-cell.destructive { color: var(--fs-status-error); }
+.ios-cell.accent { color: var(--fs-accent); }
+.dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex: none; }
+.dot.ok { background: var(--fs-status-ok); }
+.dot.error { background: var(--fs-status-error); }
+.dot.warning { background: var(--fs-status-warning); }
+.entry-icon { width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center; background: var(--fs-fill); color: var(--fs-label-secondary); font-size: 15px; flex: none; }
+.entry-icon.granted { background: color-mix(in srgb, var(--fs-status-ok) 18%, transparent); color: var(--fs-status-ok); }
+.badge-time { font-size: 13px; font-weight: 600; color: var(--fs-status-ok); font-variant-numeric: tabular-nums; }
+
+/* Not-Aus-Knopf ganz oben im Tab „Freigaben“ */
+.ios-emergency { width: 100%; height: 56px; border: 0; border-radius: var(--fs-radius-ios-button); background: var(--fs-status-error); color: var(--fs-on-status); font: 600 19px var(--fs-font); display: flex; align-items: center; justify-content: center; gap: 10px; }
+.ios-emergency svg.icon { font-size: 24px; }
+.ios-emergency[disabled] { background: var(--fs-fill); color: var(--fs-label-tertiary); }
+
+/* Karte „Not-Aus aktiv“ an Stelle des Knopfs */
+.ios-emergency-card { background: var(--fs-ios-surface); border-radius: var(--fs-radius-ios-cell); overflow: hidden; }
+.ios-emergency-card .head { background: var(--fs-status-error); color: var(--fs-on-status); padding: 12px 16px; display: flex; gap: 10px; align-items: center; }
+.ios-emergency-card .head .t { font-size: 19px; font-weight: 700; }
+.ios-emergency-card .head .s { font-size: 13px; opacity: 0.92; margin-top: 1px; }
+.ios-emergency-card .head svg.icon { font-size: 30px; }
+.ios-emergency-card .label { font-size: 12px; color: var(--fs-label-secondary); text-transform: uppercase; letter-spacing: 0.02em; padding: 10px 16px 0; }
+.ios-emergency-card .ios-cell { padding-top: 8px; padding-bottom: 8px; min-height: 0; }
+.ios-emergency-card .lift { color: var(--fs-accent); font-weight: 600; justify-content: center; }
+.instance-icon { font-size: 20px; color: var(--fs-label-secondary); }
+.state { font-size: 13px; display: flex; gap: 5px; align-items: center; white-space: nowrap; }
+
+/* Tab-Leiste */
+.ios-tabbar { position: absolute; left: 0; right: 0; bottom: 0; height: 83px; background: color-mix(in srgb, var(--fs-ios-surface) 92%, transparent); border-top: 0.5px solid var(--fs-separator); display: flex; justify-content: space-around; padding-top: 7px; }
+.ios-tab { display: flex; flex-direction: column; align-items: center; gap: 3px; font-size: 10px; font-weight: 500; color: var(--fs-label-secondary); width: 90px; }
+.ios-tab svg.icon { font-size: 26px; }
+.ios-tab.active { color: var(--fs-accent); }
+.ios-homeindicator { position: absolute; bottom: 8px; left: 50%; transform: translateX(-50%); width: 134px; height: 5px; border-radius: 3px; background: var(--fs-label); }
+
+/* Bestätigungsdialog (confirmationDialog) */
+.ios-scrim { position: absolute; inset: 0; background: var(--fs-scrim); }
+.ios-sheet { position: absolute; left: 8px; right: 8px; bottom: 34px; display: flex; flex-direction: column; gap: 8px; }
+.ios-sheet .group { background: color-mix(in srgb, var(--fs-ios-surface) 96%, transparent); border-radius: 14px; overflow: hidden; text-align: center; }
+.ios-sheet .msg { padding: 15px 18px; font-size: 13px; color: var(--fs-label-secondary); line-height: 1.38; }
+.ios-sheet .msg b { display: block; font-size: 13px; font-weight: 600; margin-bottom: 4px; }
+.ios-sheet .action { border-top: 0.5px solid var(--fs-separator); height: 57px; display: grid; place-items: center; font-size: 20px; color: var(--fs-accent); }
+.ios-sheet .action.destructive { color: var(--fs-status-error); }
+.ios-sheet .cancel { height: 57px; display: grid; place-items: center; font-size: 20px; font-weight: 600; color: var(--fs-accent); }
+
+/* Face ID */
+.faceid-hud { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: 160px; height: 160px; border-radius: 30px; background: color-mix(in srgb, var(--fs-ios-surface) 94%, transparent); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; font-size: 17px; font-weight: 500; box-shadow: 0 10px 40px var(--fs-scrim); }
+.faceid-hud svg { width: 64px; height: 64px; stroke: var(--fs-label); fill: none; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+
+/* Mac nicht erreichbar (ContentUnavailableView) */
+.unavailable { text-align: center; padding: 26px 32px 0; }
+.unavailable .big { font-size: 46px; color: var(--fs-label-secondary); }
+.unavailable h2 { font-size: 22px; margin: 10px 0 8px; }
+.unavailable p { font-size: 15px; color: var(--fs-label-secondary); margin: 0 0 14px; line-height: 1.4; }
+.unavailable .link { color: var(--fs-accent); font-size: 17px; margin: 6px 0; }
+
+/* Kopplungsseite */
+.pairing { padding: 8px 20px; text-align: center; }
+.pairing .logo { width: 88px; height: 88px; border-radius: 22px; margin: 4px auto 12px; display: block; }
+.pairing h1 { font-size: 34px; margin: 0 0 6px; }
+.pairing p { color: var(--fs-label-secondary); font-size: 16px; margin: 0 0 22px; line-height: 1.35; }
+.pairing .hint { font-size: 13px; color: var(--fs-label-secondary); margin: 8px 4px 22px; display: flex; gap: 6px; justify-content: center; align-items: center; }
+.pairing .steps { text-align: left; background: var(--fs-ios-surface); border-radius: var(--fs-radius-ios-cell); padding: 16px; }
+.pairing .steps h3 { margin: 0 0 12px; font-size: 17px; }
+.pairing .step { display: flex; gap: 12px; font-size: 15px; margin-bottom: 12px; line-height: 1.35; }
+.pairing .step .n { width: 24px; height: 24px; border-radius: 50%; background: var(--fs-accent); color: var(--fs-on-accent); display: grid; place-items: center; font-size: 13px; font-weight: 700; flex: none; }
+.pairing .primary { margin-top: 18px; height: 50px; border-radius: var(--fs-radius-ios-button); background: var(--fs-accent); color: var(--fs-on-accent); display: grid; place-items: center; font-weight: 600; }
+
+/* ---------- Mac (Fenster 1180 × 760) ---------- */
+
+.mac-desk { width: 1240px; height: 820px; padding: 30px; background: var(--fs-brand-tile); font-size: 13px; position: relative; }
+.mac-window { width: 1180px; height: 760px; border-radius: var(--fs-radius-mac-window); overflow: hidden; background: var(--fs-mac-surface); box-shadow: 0 20px 60px var(--fs-scrim), 0 0 0 0.5px var(--fs-separator); display: grid; grid-template-columns: 230px 300px 1fr; position: relative; }
+.mac-sidebar { background: var(--fs-mac-window); border-right: 0.5px solid var(--fs-separator); display: flex; flex-direction: column; }
+.traffic { display: flex; gap: 8px; padding: 18px 18px 14px; }
+.traffic span { width: 12px; height: 12px; border-radius: 50%; background: var(--fs-label-tertiary); }
+.traffic span:nth-child(1) { background: var(--fs-status-error); }
+.traffic span:nth-child(2) { background: var(--fs-status-warning); }
+.traffic span:nth-child(3) { background: var(--fs-status-ok); }
+.mac-sidebar nav { flex: 1; padding: 0 10px; }
+.mac-sidebar .sh { font-size: 11px; font-weight: 600; color: var(--fs-label-secondary); padding: 12px 8px 4px; }
+.mac-sidebar .item { display: flex; align-items: center; gap: 8px; padding: 5px 8px; border-radius: 6px; }
+.mac-sidebar .item svg.icon { color: var(--fs-accent); font-size: 15px; }
+.mac-sidebar .item .count { margin-left: auto; color: var(--fs-label-secondary); font-size: 12px; }
+.mac-sidebar .item.selected { background: var(--fs-accent); color: var(--fs-on-accent); }
+.mac-sidebar .item.selected svg.icon, .mac-sidebar .item.selected .count { color: var(--fs-on-accent); }
+.mac-footer { padding: 12px; border-top: 0.5px solid var(--fs-separator); display: flex; flex-direction: column; gap: 8px; }
+.pill { align-self: flex-start; display: flex; gap: 6px; align-items: center; padding: 4px 10px; border-radius: 99px; font-size: 13px; font-weight: 500; color: var(--fs-label-secondary); background: var(--fs-fill); }
+.pill.ok { color: var(--fs-status-ok); background: color-mix(in srgb, var(--fs-status-ok) 15%, transparent); }
+.pill.error { color: var(--fs-status-error); background: color-mix(in srgb, var(--fs-status-error) 15%, transparent); }
+.mac-footer .buttons { display: flex; gap: 6px; }
+.mac-footer .buttons .mac-btn.danger { flex: none; }
+.mac-btn { flex: 1; height: 24px; border-radius: var(--fs-radius-mac-control); background: var(--fs-mac-control); border: 0.5px solid var(--fs-separator); box-shadow: 0 0.5px 1px var(--fs-separator); display: flex; align-items: center; justify-content: center; gap: 5px; font-size: 13px; padding: 0 8px; white-space: nowrap; min-width: 0; }
+.mac-btn.disabled { color: var(--fs-label-tertiary); }
+.mac-btn.danger { background: var(--fs-status-error); color: var(--fs-on-status); border-color: transparent; font-weight: 600; }
+.mac-btn.default { background: var(--fs-accent); color: var(--fs-on-accent); border-color: transparent; }
+.mac-btn.inline { flex: none; }
+.mac-footer .tiny { font-size: 11px; color: var(--fs-label-secondary); display: flex; gap: 6px; align-items: center; }
+.mac-footer .tinier { font-size: 10px; color: var(--fs-label-tertiary); }
+.mac-content { border-right: 0.5px solid var(--fs-separator); display: flex; flex-direction: column; }
+.mac-titlebar { height: 52px; display: flex; align-items: center; padding: 0 16px; font-size: 15px; font-weight: 700; border-bottom: 0.5px solid var(--fs-separator); gap: 8px; }
+.mac-titlebar .tools { margin-left: auto; color: var(--fs-label-secondary); font-size: 17px; }
+.mac-search { margin: 10px 12px 6px; height: 26px; border-radius: 6px; background: var(--fs-fill); color: var(--fs-label-secondary); display: flex; align-items: center; padding: 0 8px; gap: 6px; }
+.mac-row { display: flex; gap: 10px; align-items: center; padding: 7px 12px; margin: 0 6px; border-radius: 6px; }
+.mac-row.selected { background: var(--fs-fill); }
+.mac-row .grow { flex: 1; min-width: 0; }
+.mac-row .sub { font-size: 11px; color: var(--fs-label-secondary); }
+.avatar { width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center; font-weight: 600; color: var(--fs-ios-surface); background: var(--fs-label-secondary); flex: none; }
+.mac-detail { display: flex; flex-direction: column; min-width: 0; }
+.mac-detail .body { padding: 22px 28px; }
+.mac-detail h2 { margin: 0; font-size: 22px; }
+.field { display: grid; grid-template-columns: 120px 1fr; padding: 8px 0; border-bottom: 0.5px solid var(--fs-separator); }
+.field .k { color: var(--fs-label-secondary); }
+
+/* Balken „Not-Aus aktiv“ über der Detailspalte (wie VaultBanner) */
+.mac-emergency-bar { background: var(--fs-status-error); color: var(--fs-on-status); padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+.mac-emergency-bar .top { display: flex; align-items: center; gap: 12px; }
+.mac-emergency-bar .top svg.icon { font-size: 26px; }
+.mac-emergency-bar .top .t { font-weight: 700; font-size: 14px; }
+.mac-emergency-bar .top .s { font-size: 12px; opacity: 0.92; margin-top: 2px; }
+.mac-emergency-bar .top .mac-btn { color: var(--fs-label); }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip { display: flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 99px; background: var(--fs-mac-control); color: var(--fs-label); font-size: 12px; }
+.chip .p { color: var(--fs-label-secondary); }
+
+/* Dialoge */
+.mac-scrim { position: absolute; inset: 0; background: color-mix(in srgb, var(--fs-scrim) 35%, transparent); }
+.mac-alert { position: absolute; left: 50%; top: 150px; transform: translateX(-50%); width: 300px; border-radius: 12px; background: var(--fs-mac-window); box-shadow: 0 20px 50px var(--fs-scrim), 0 0 0 0.5px var(--fs-separator); padding: 20px 16px 16px; text-align: center; }
+.mac-alert .appicon { width: 64px; height: 64px; display: block; margin: 0 auto 10px; }
+.mac-alert h3 { margin: 0 0 6px; font-size: 13px; font-weight: 700; }
+.mac-alert p { margin: 0 0 16px; font-size: 11px; line-height: 1.4; }
+.mac-alert .stack { display: flex; flex-direction: column; gap: 8px; }
+.mac-alert .stack .mac-btn { flex: none; height: 28px; }
+.mac-alert .destructive-text { color: var(--fs-status-error); font-weight: 600; }
+.touchid { width: 64px; height: 64px; margin: 0 auto 10px; border-radius: 50%; display: grid; place-items: center; background: var(--fs-mac-control); box-shadow: 0 0 0 0.5px var(--fs-separator); }
+.touchid svg { width: 42px; height: 42px; stroke: var(--fs-status-error); fill: none; stroke-width: 1.8; stroke-linecap: round; }
+
+/* App-Menü */
+.mac-menubar { z-index: 2; position: absolute; left: 0; right: 0; top: 0; height: 26px; background: color-mix(in srgb, var(--fs-mac-window) 90%, transparent); display: flex; gap: 18px; align-items: center; padding: 0 16px; font-size: 13px; }
+.mac-menubar b { font-weight: 700; }
+.mac-menu { z-index: 3; position: absolute; top: 26px; left: 44px; width: 260px; background: var(--fs-mac-window); border-radius: 8px; box-shadow: 0 10px 30px var(--fs-scrim), 0 0 0 0.5px var(--fs-separator); padding: 5px; font-size: 13px; }
+.mac-menu .mi { padding: 4px 10px; border-radius: 4px; display: flex; justify-content: space-between; }
+.mac-menu .mi .key { color: var(--fs-label-secondary); }
+.mac-menu .mi.hl { background: var(--fs-accent); color: var(--fs-on-accent); }
+.mac-menu .mi.hl .key { color: var(--fs-on-accent); }
+.mac-menu hr { border: 0; border-top: 0.5px solid var(--fs-separator); margin: 5px 10px; }

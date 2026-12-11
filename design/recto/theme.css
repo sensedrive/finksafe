@@ -1,0 +1,69 @@
+/*
+ * Finksafe – Designsystem für Recto.
+ * Quelle: design/brand/README.md (Icon-Paar 09 „FinkSafe · Himbeere“) und ADR 0007.
+ * Seiten benutzen nur diese Tokens, nie Einzelwerte. Bedeutung: DESIGN.md.
+ */
+
+:root {
+  color-scheme: light dark;
+
+  /* Akzent der Oberfläche (AccentColor in beiden Asset-Katalogen) */
+  --fs-accent: #A73058;
+  --fs-on-accent: #FFFFFF;
+
+  /* Marke, nur im Icon und in Markendarstellungen, nie für Text */
+  --fs-brand-raspberry: #CF4A6E;
+  --fs-brand-tile: #FFE8E8;
+  --fs-brand-inner-edge: #FFD1D2;
+  --fs-brand-badge: #C13D65;
+  --fs-brand-lock: #FFF5F5;
+
+  /* Status: Systemfarben, nie durch den Akzent ersetzt */
+  --fs-status-ok: #34C759;       /* Grün: frei, in Ordnung, bestätigt */
+  --fs-status-error: #FF3B30;    /* Rot: Fehler, Not-Aus */
+  --fs-status-warning: #FF9500;  /* Orange: Warnung, noch nicht erreicht */
+  --fs-on-status: #FFFFFF;
+
+  /* Flächen und Text: Systemwerte von iOS und macOS, keine Markenfarben */
+  --fs-label: #000000;
+  --fs-label-secondary: rgba(60, 60, 67, 0.6);
+  --fs-label-tertiary: rgba(60, 60, 67, 0.3);
+  --fs-separator: rgba(60, 60, 67, 0.29);
+  --fs-fill: rgba(120, 120, 128, 0.16);
+  --fs-scrim: rgba(0, 0, 0, 0.4);
+  --fs-ios-background: #F2F2F7;
+  --fs-ios-surface: #FFFFFF;
+  --fs-mac-window: #ECECEC;
+  --fs-mac-surface: #FFFFFF;
+  --fs-mac-control: #FFFFFF;
+
+  /* Schrift und Form */
+  --fs-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", system-ui, sans-serif;
+  --fs-radius-ios-cell: 10px;
+  --fs-radius-ios-button: 14px;
+  --fs-radius-mac-control: 6px;
+  --fs-radius-mac-window: 10px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --fs-accent: #EF5F7F;
+    --fs-on-accent: #FFFFFF;
+
+    --fs-status-ok: #30D158;
+    --fs-status-error: #FF453A;
+    --fs-status-warning: #FF9F0A;
+
+    --fs-label: #FFFFFF;
+    --fs-label-secondary: rgba(235, 235, 245, 0.6);
+    --fs-label-tertiary: rgba(235, 235, 245, 0.3);
+    --fs-separator: rgba(84, 84, 88, 0.65);
+    --fs-fill: rgba(120, 120, 128, 0.32);
+    --fs-scrim: rgba(0, 0, 0, 0.55);
+    --fs-ios-background: #000000;
+    --fs-ios-surface: #1C1C1E;
+    --fs-mac-window: #1E1E1E;
+    --fs-mac-surface: #1E1E1E;
+    --fs-mac-control: #323232;
+  }
+}

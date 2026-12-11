@@ -14,6 +14,9 @@ jede Bilddatei in den Apps wird daraus erzeugt, nicht von Hand gezeichnet (ADR 0
 | `finksafe-offen.svg` | Fink mit offenem Schloss, 1024 × 1024 | App-Icon auf dem Mac und dem iPhone |
 | `finksafe-geschlossen.svg` | Fink mit geschlossenem Schloss | heute nirgends eingebaut; bereit für eine spätere Anzeige des gesperrten Tresors |
 
+Das Recto-Projekt unter `design/recto` übernimmt die Palette als Tokens in `design/recto/theme.css`; Oberflächen
+werden dort zuerst entworfen (`design/recto/DESIGN.md`).
+
 Die beiden Dateien unterscheiden sich nur im Bügel des Schlosses und in den Kennungen ihrer Elemente.
 
 Aufbau der Quelle: Die Kachel liegt bei 48 bis 976 Einheiten mit Eckradius 212, darum ist der Rand transparent. Für den
@@ -64,3 +67,22 @@ etwa 2 sichtbar, ab etwa 10 deutlich), auch mit simulierter Rot-, Grün- und Bla
 | `#EF5F7F` gegen Systemorange dunkel `#FF9F0A` | 19,9 | 10,9 |
 | `#EF5F7F` gegen Systemgrün dunkel `#30D158` | 36,9 | 9,0 |
 | `#CF4A6E` gegen UptimeFink-Pflaume `#622D61` | 23,7 | 17,0 |
+
+## Systemfarben im Entwurf
+
+Die Apps nehmen für Flächen, Text und Trennlinien die Systemfarben (`.secondary`, `systemGroupedBackground` …) und
+führen dafür keine eigenen Werte. Damit der Entwurf unter `design/recto` sie zeigen kann, stehen ihre Werte hier; das
+Recto-Projekt übernimmt sie als Tokens in `design/recto/theme.css` und nirgends sonst.
+
+| Rolle | Hell | Dunkel | Token |
+| --- | --- | --- | --- |
+| Systemrot, -orange, -grün | `#FF3B30`, `#FF9500`, `#34C759` | `#FF453A`, `#FF9F0A`, `#30D158` | `--fs-status-*` |
+| Schrift auf Akzent und Status | `#FFFFFF` | `#FFFFFF` | `--fs-on-accent`, `--fs-on-status` |
+| Text | `#000000` | `#FFFFFF` | `--fs-label` |
+| Text, zweitrangig | `rgba(60, 60, 67, 0.6)` | `rgba(235, 235, 245, 0.6)` | `--fs-label-secondary` |
+| Text, drittrangig | `rgba(60, 60, 67, 0.3)` | `rgba(235, 235, 245, 0.3)` | `--fs-label-tertiary` |
+| Trennlinie | `rgba(60, 60, 67, 0.29)` | `rgba(84, 84, 88, 0.65)` | `--fs-separator` |
+| Füllung | `rgba(120, 120, 128, 0.16)` | `rgba(120, 120, 128, 0.32)` | `--fs-fill` |
+| Abdunklung | `rgba(0, 0, 0, 0.4)` | `rgba(0, 0, 0, 0.55)` | `--fs-scrim` |
+| iOS-Grund, gruppierte Fläche | `#F2F2F7`, `#FFFFFF` | `#000000`, `#1C1C1E` | `--fs-ios-background`, `--fs-ios-surface` |
+| Mac-Fenstergrund, Inhalt, Bedienfläche | `#ECECEC`, `#FFFFFF`, `#FFFFFF` | `#1E1E1E`, `#1E1E1E`, `#323232` | `--fs-mac-window`, `--fs-mac-surface`, `--fs-mac-control` |
