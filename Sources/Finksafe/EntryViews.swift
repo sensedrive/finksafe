@@ -113,6 +113,10 @@ struct EntryDetailView: View {
                         .font(.caption)
                         .foregroundStyle(.green)
                         .monospacedDigit()
+                } else if model.status.emergencyActive {
+                    Label("Gesperrt (Not-Aus)", systemImage: "exclamationmark.octagon.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red)
                 }
             }
         }

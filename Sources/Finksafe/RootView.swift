@@ -45,6 +45,7 @@ struct RootView: View {
             detail
                 .safeAreaInset(edge: .top) {
                     VStack(spacing: 0) {
+                        EmergencyBanner()
                         VaultBanner()
                         PendingRequestBanner()
                     }
@@ -60,6 +61,14 @@ struct RootView: View {
             .environmentObject(model)
         }
         .overlay(alignment: .bottom) { NoticeBanner() }
+        .alert("Not-Aus auslösen?", isPresented: $model.confirmEmergency) {
+            Button("Not-Aus auslösen", role: .destructive) { Task { await model.triggerEmergency() } }
+            // Recto draft: „Abbrechen“ is the default button, Return does not trigger the Not-Aus.
+            Button("Abbrechen", role: .cancel) {}
+                .keyboardShortcut(.defaultAction)
+        } message: {
+            Text("Jede Finksafe-Instanz sperrt sofort: Freigaben enden, laufende Anfragen und Befehle brechen ab, offene Anfragen werden abgelehnt. Aufheben geht nur mit Touch ID, Face ID oder als Admin auf Linux.")
+        }
         .sheet(isPresented: $updates.showSheet) {
             UpdateSheet().environmentObject(updates)
         }
@@ -232,14 +241,32 @@ struct SidebarFooter: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             LockPill()
-            Button {
-                Task { await model.lock() }
-            } label: {
-                Label("Jetzt sperren", systemImage: "lock")
-                    .frame(maxWidth: .infinity)
+            HStack(spacing: 6) {
+                Button {
+                    Task { await model.lock() }
+                } label: {
+                    Label("Jetzt sperren", systemImage: "lock")
+                        .frame(maxWidth: .infinity)
+                }
+                .disabled(model.status.grants.isEmpty || !model.brokerRunning)
+                // Always usable, also without any grant: the Not-Aus also ends requests and commands on every instance.
+                Button {
+                    model.confirmEmergency = true
+                } label: {
+                    Label("Not-Aus", systemImage: "exclamationmark.octagon.fill")
+                        .fontWeight(.semibold)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .help("Sperrt sofort alle Finksafe-Instanzen des Verbunds")
             }
-            .disabled(model.status.grants.isEmpty || !model.brokerRunning)
-            if let activity = model.status.lastActivity {
+            if let stop = model.status.emergency, stop.active {
+                Text(stop.footer)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .help(stop.footer)
+            } else if let activity = model.status.lastActivity {
                 Text(activity.text)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -273,21 +300,29 @@ struct LockPill: View {
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
-        let open = model.brokerRunning && !model.status.grants.isEmpty
-        HStack(spacing: 6) {
-            Image(systemName: open ? "lock.open.fill" : "lock.fill")
-            if open {
-                Text("\(model.status.grantedCount) freigegeben · \(formatClock(model.status.maxRemaining ?? 0))")
-                    .monospacedDigit()
-            } else {
-                Text("Gesperrt")
-            }
+        if model.brokerRunning && model.status.emergencyActive {
+            capsule(Label("Not-Aus aktiv", systemImage: "exclamationmark.octagon.fill"), color: .red)
+        } else {
+            let open = model.brokerRunning && !model.status.grants.isEmpty
+            capsule(HStack(spacing: 6) {
+                Image(systemName: open ? "lock.open.fill" : "lock.fill")
+                if open {
+                    Text("\(model.status.grantedCount) freigegeben · \(formatClock(model.status.maxRemaining ?? 0))")
+                        .monospacedDigit()
+                } else {
+                    Text("Gesperrt")
+                }
+            }, color: open ? .green : .secondary)
         }
-        .font(.callout.weight(.medium))
-        .padding(.horizontal, 10)
-        .padding(.vertical, 4)
-        .foregroundStyle(open ? Color.green : Color.secondary)
-        .background(Capsule().fill(open ? Color.green.opacity(0.15) : Color.secondary.opacity(0.15)))
+    }
+
+    private func capsule(_ content: some View, color: Color) -> some View {
+        content
+            .font(.callout.weight(.medium))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .foregroundStyle(color)
+            .background(Capsule().fill(color.opacity(0.15)))
     }
 }
 
@@ -390,5 +425,109 @@ struct VaultBanner: View {
             .padding(12)
             .background(Color.red.gradient)
         }
+    }
+}
+
+/// Shown while the Not-Aus is active: since when, who triggered it, every instance with its state, „Aufheben …“ (Touch ID).
+struct EmergencyBanner: View {
+    @EnvironmentObject private var model: AppModel
+    @State private var working = false
+
+    var body: some View {
+        if model.brokerRunning, let stop = model.status.emergency, stop.active {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.octagon.fill")
+                        .font(.title)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(stop.title)
+                            .fontWeight(.bold)
+                        Text("Alle Instanzen sind gesperrt. Kein Agent kommt an Zugänge, bis ein Mensch den Not-Aus aufhebt.")
+                            .font(.callout)
+                            .opacity(0.92)
+                    }
+                    Spacer()
+                    if working { ProgressView().controlSize(.small) }
+                    Button("Aufheben …") {
+                        Task {
+                            working = true
+                            await model.liftEmergency()
+                            working = false
+                        }
+                    }
+                    .foregroundStyle(.primary)
+                    .disabled(working)
+                }
+                .foregroundStyle(.white)
+                if !stop.instances.isEmpty {
+                    ChipFlow(spacing: 6) {
+                        ForEach(stop.instances) { instance in
+                            EmergencyInstanceChip(instance: instance)
+                        }
+                    }
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.red)
+        }
+    }
+}
+
+/// One instance of the Verbund in the Not-Aus banner: green when confirmed, orange while not reached.
+struct EmergencyInstanceChip: View {
+    let instance: EmergencyInstanceStatus
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: instance.confirmed ? "checkmark.circle.fill" : "clock.fill")
+                .foregroundStyle(instance.confirmed ? Color.green : Color.orange)
+            Text(instance.name)
+                .foregroundStyle(.primary)
+            Text(instance.stateText)
+                .foregroundStyle(.secondary)
+        }
+        .font(.caption)
+        .lineLimit(1)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(Capsule().fill(Color(nsColor: .controlBackgroundColor)))
+    }
+}
+
+/// Left to right, wrapping into a new row when the next view does not fit.
+struct ChipFlow: Layout {
+    var spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        arrange(width: proposal.width ?? .infinity, subviews).size
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let frames = arrange(width: bounds.width, subviews).frames
+        for (subview, frame) in zip(subviews, frames) {
+            subview.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY), proposal: ProposedViewSize(frame.size))
+        }
+    }
+
+    private func arrange(width: CGFloat, _ subviews: Subviews) -> (frames: [CGRect], size: CGSize) {
+        var frames: [CGRect] = []
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var maxX: CGFloat = 0
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > 0, x + size.width > width {
+                x = 0
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            frames.append(CGRect(origin: CGPoint(x: x, y: y), size: size))
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+            maxX = max(maxX, x - spacing)
+        }
+        return (frames, CGSize(width: maxX, height: y + rowHeight))
     }
 }

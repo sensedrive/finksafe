@@ -29,6 +29,7 @@ struct FinksafeApp: App {
             CommandGroup(after: .appInfo) {
                 Button("Nach Updates suchen …") { Task { await updates.check(manual: true) } }
                     .disabled(updates.isBusy)
+                Button("Not-Aus …") { model.confirmEmergency = true }
             }
         }
     }

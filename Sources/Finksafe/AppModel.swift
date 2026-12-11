@@ -15,6 +15,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var brokerRunning = false
     @Published private(set) var brokerText = "startet …"
     @Published var notice: Notice?
+    /// Shows the confirmation dialog of the Not-Aus (sidebar button and app menu).
+    @Published var confirmEmergency = false
 
     static let grantSeconds = 3600
 
@@ -211,7 +213,7 @@ final class AppModel: ObservableObject {
     /// Touch ID, then `grant` for 3600 s. `ids == nil` grants all entries.
     @discardableResult
     func grant(_ ids: [String]?, reason: String) async -> Bool {
-        guard await authenticate(reason) else { return false }
+        guard allowedOutsideEmergency(), await authenticate(reason) else { return false }
         var params: [String: Any] = ["seconds": Self.grantSeconds]
         params["entries"] = ids ?? NSNull()
         return report(await call("grant", params), success: "Für 60 Minuten freigegeben.")
@@ -229,6 +231,26 @@ final class AppModel: ObservableObject {
 
     func lock() async {
         report(await call("lock"), success: "Alle Freigaben beendet.")
+    }
+
+    // MARK: Not-Aus
+
+    /// After the confirmation dialog (no Touch ID): `notaus_trigger` locks every instance of the Verbund.
+    func triggerEmergency() async {
+        report(await call("notaus_trigger"), success: "Not-Aus ausgelöst – alle Instanzen sind gesperrt.")
+    }
+
+    /// Touch ID, then `notaus_lift` for every instance. Cancelled Touch ID: the Not-Aus stays active.
+    func liftEmergency() async {
+        guard await authenticate("den Not-Aus auf allen Instanzen aufheben") else { return }
+        report(await call("notaus_lift"), success: "Not-Aus aufgehoben – alles bleibt gesperrt, bis du freigibst.")
+    }
+
+    /// False while the Not-Aus is active: granting and approving would only be refused, so it says so and nothing is sent.
+    private func allowedOutsideEmergency() -> Bool {
+        guard status.emergencyActive else { return true }
+        show(emergencyGrantHint, .failure)
+        return false
     }
 
     /// Touch ID, then `create_agent_key`. Returns the key; the model keeps no copy.
@@ -353,7 +375,7 @@ final class AppModel: ObservableObject {
 
     /// Touch ID naming agent and entries, then `approve_request`.
     func approveRequest(_ request: PendingRequest) async {
-        guard await authenticate(remoteGrantReason(request)) else { return }
+        guard allowedOutsideEmergency(), await authenticate(remoteGrantReason(request)) else { return }
         report(await call("approve_request", ["id": request.id]),
                success: "Freigegeben für \(request.agentName) · \(request.minutes) Min.")
     }
@@ -364,7 +386,7 @@ final class AppModel: ObservableObject {
 
     /// Touch ID naming agent, program and entry, then `command_approve`. `remember` stores the command for the entry.
     func approveCommand(_ request: PendingRequest, remember: Bool) async -> Bool {
-        guard let command = request.command else { return false }
+        guard let command = request.command, allowedOutsideEmergency() else { return false }
         let reason = "\(request.agentName): \(command.program) für „\(command.entryName)“ "
             + (remember ? "ausführen und merken" : "einmal ausführen")
         guard await authenticate(reason) else { return false }

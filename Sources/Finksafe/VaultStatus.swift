@@ -15,6 +15,8 @@ struct VaultStatus {
     var pendingRequests: [PendingRequest] = []
     /// Vault synchronisation; nil = this device is in no sync group.
     var sync: SyncStatus?
+    /// Not-Aus of the whole Verbund; nil = broker without Not-Aus.
+    var emergency: EmergencyStatus?
 
     static let empty = VaultStatus()
 
@@ -30,6 +32,7 @@ struct VaultStatus {
         remote = (reply["remote"] as? [String: Any]).flatMap(RemoteStatus.init)
         pendingRequests = (reply["pending_requests"] as? [[String: Any]] ?? []).compactMap(PendingRequest.init)
         sync = (reply["sync"] as? [String: Any]).flatMap(SyncStatus.init)
+        emergency = (reply["notaus"] as? [String: Any]).flatMap(EmergencyStatus.init)
     }
 
     private init() {}
@@ -47,6 +50,9 @@ struct VaultStatus {
     func remaining(for entryID: String) -> Int? {
         grants.filter { $0.entries?.contains(entryID) ?? true }.map(\.remaining).max()
     }
+
+    /// While active, nothing opens access until a human lifts the Not-Aus.
+    var emergencyActive: Bool { emergency?.active == true }
 
     var grantedCount: Int { entries.filter(\.granted).count }
     var maxRemaining: Int? { grants.map(\.remaining).max() }
@@ -556,7 +562,7 @@ func intValue(_ any: Any?) -> Int? {
     return Int(number.doubleValue.rounded())
 }
 
-private func parseDate(_ string: String) -> Date? {
+func parseDate(_ string: String) -> Date? {
     let formatter = ISO8601DateFormatter()
     if let date = formatter.date(from: string) { return date }
     formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -616,6 +622,7 @@ func brokerMessage(_ code: String) -> String {
     case "not_granted": return "Eintrag nicht freigegeben."
     case "unknown_command": return "Befehl nicht gefunden – er ist schon vergessen."
     case "not_command": return "Das ist keine Befehlsanfrage."
+    case "emergency_stop": return emergencyGrantHint
     default: return "Fehler (\(code))."
     }
 }
