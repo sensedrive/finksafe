@@ -19,6 +19,8 @@ public struct ExecError: Error, Equatable, CustomStringConvertible {
     public static func invalidRequest(_ detail: String) -> ExecError { ExecError("invalid_request", detail) }
     public static func cwdMissing(_ detail: String) -> ExecError { ExecError("cwd_missing", detail) }
     public static func spawnFailed(_ detail: String) -> ExecError { ExecError("spawn_failed", detail) }
+    /// Ended from outside (Not-Aus) before it finished; there is no result.
+    public static let stopped = ExecError("stopped")
 }
 
 /// What the agent asks for. Templates: `{{field}}`, `{{files.NAME}}` (see `CommandPlanner`).

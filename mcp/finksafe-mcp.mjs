@@ -5,7 +5,7 @@
 //   request       HTTP request through Finksafe, logged in as the entry (path must be allowed by its plugin)
 //   unlock        grant access with the agent key configured for this server (FINKSAFE_AGENT_KEY)
 //   lock          end all grants
-//   (Not-Aus: unlock, request_access, request and check_login answer emergency_stop with a sentence, as an error;
+//   (Not-Aus: unlock, request_access, request, check_login and finksafe_exec answer emergency_stop with a sentence, as an error;
 //    list_entries keeps answering with emergency_stop: true)
 //   request_access ask the human for entries: ntfy push, approval with Face ID on the iPhone or Touch ID at the Mac
 //   finksafe_toolbox  command-line tools Finksafe can run with an entry (installed?, fitting entries, examples)
@@ -33,6 +33,7 @@ const EMERGENCY_HINT = ' emergency_stop: Not-Aus aktiv, nichts lässt sich freig
 const EXEC_STATUSES = [
   'ok', 'approval_required', 'denied', 'expired', 'locked', 'not_granted', 'tool_missing', 'secret_in_arguments',
   'unknown_field', 'invalid_request', 'cwd_missing', 'spawn_failed', 'too_many_requests', 'already_used', 'unavailable',
+  EMERGENCY_STOP,
 ];
 const DEFAULT_WAIT_SECONDS = 60;
 /** Broker defaults when the agent leaves them out (exec): the longest it may wait, its run timeout. */
@@ -221,7 +222,8 @@ const TOOLS = [
       '(Werkzeug fehlt auf dem Rechner von Finksafe – install aus finksafe_toolbox dem Menschen nennen), ' +
       'secret_in_arguments, unknown_field (Feld gibt es beim Eintrag nicht – fields des Plugins prüfen), invalid_request, ' +
       'cwd_missing, spawn_failed, too_many_requests (schon drei offene Anfragen), already_used (bestätigter Befehl lief ' +
-      'schon), unavailable. hint erklärt manche status in einem Satz.',
+      'schon), unavailable. hint erklärt manche status in einem Satz. emergency_stop: Not-Aus aktiv – kein Befehl startet ' +
+      'oder lässt sich bestätigen, ein laufender wurde beendet (keine Ausgabe); dem Menschen Bescheid sagen (message erklärt es).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -421,6 +423,8 @@ async function callTool(name, args = {}) {
         { op: 'exec', entry, tool, argv, env, stdin, files, cwd, input, timeout_seconds, reason, wait_seconds, request_id },
         Math.max(timeoutMs, (wait + run) * 1000 + 25000),
       );
+      const stopped = emergencyStop(reply);
+      if (stopped) return stopped;
       if (!reply || !EXEC_STATUSES.includes(reply.status)) return { status: 'unavailable' };
       const result = { status: reply.status };
       if (reply.status === 'ok') {

@@ -12,26 +12,9 @@ let toolbox: [String: ToolProfile] = {
     }
 }()
 
-/// What an open command request will run once approved. In memory only, like the desk.
-struct PlannedCommand: Sendable {
-    let entryID: String
-    let spec: CommandSpec
-    let input: String?
-    let timeout: Double
-}
-
-final class CommandPlans: @unchecked Sendable {
-    private let lock = NSLock()
-    private var plans: [String: PlannedCommand] = [:]   // request id → plan, removed when run or ended
-
-    func put(_ id: String, _ plan: PlannedCommand) { lock.withLock { plans[id] = plan } }
-    func peek(_ id: String) -> PlannedCommand? { lock.withLock { plans[id] } }
-    /// Single use: an approved request runs exactly once.
-    func take(_ id: String) -> PlannedCommand? { lock.withLock { plans.removeValue(forKey: id) } }
-    func prune(keeping ids: Set<String>) { lock.withLock { plans = plans.filter { ids.contains($0.key) } } }
-}
-
 let commandPlans = CommandPlans()
+/// Commands running right now; the Not-Aus ends them with their process group.
+let runningCommands = RunningCommands()
 
 // MARK: display
 
@@ -126,6 +109,12 @@ func execResultJSON(_ result: ExecResult) -> JSON {
 /// Request op `exec`. `record` writes the agent's audit record (detail, result).
 func execCommand(_ request: JSON, actor: JSON, record: (VaultEntry?, String?, String) -> Void) async -> JSON {
     let wait: Double = if case .number(let value)? = request["wait_seconds"], value.isFinite { min(max(value, 0), 120) } else { 60 }
+    // Not-Aus: nothing starts, no request opens, a waiting follow-up gets the same answer.
+    let named: VaultEntry? = if case .string(let reference)? = request["entry"] { vault.snapshot().entry(reference) } else { nil }
+    if let refused = refuseDuringEmergency(named == nil ? nil : "Befehl", entry: named, record: record) {
+        if case .string(let id)? = request["request_id"] { endCommandRequest(id) }
+        return refused
+    }
 
     // Follow-up on a request: pending → wait; approved → run once (then already_used); denied/expired → that status.
     if case .string(let id)? = request["request_id"] {
@@ -179,6 +168,9 @@ func execCommand(_ request: JSON, actor: JSON, record: (VaultEntry?, String?, St
         let plan = PlannedCommand(entryID: entry.id, spec: planned.spec, input: input, timeout: timeout)
         switch await grants.run(entry: entry.id, { await runPlanned(plan, actor: actor, remembered: true) }) {
         case .completed(let reply): return reply
+        case .denied(.emergencyStop):
+            record(entry, display, DenyReason.emergencyStop.rawValue)
+            return emergencyReply()
         case .denied(let reason):
             record(entry, display, reason.rawValue)
             return .object([
@@ -194,6 +186,12 @@ func execCommand(_ request: JSON, actor: JSON, record: (VaultEntry?, String?, St
         return statusReply("too_many_requests")
     }
     commandPlans.put(opened.id, PlannedCommand(entryID: entry.id, spec: planned.spec, input: input, timeout: timeout))
+    // Not-Aus triggered while this request was being planned: the lockdown did not see it yet, so it ends here, before
+    // anyone is asked (the vault flag is set before the lockdown denies, so one of the two always catches it).
+    if let refused = refuseDuringEmergency(display, entry: entry, record: record) {
+        endCommandRequest(opened.id)
+        return refused
+    }
     record(entry, display, "pending")
     lastActivity.record("Befehl angefragt von \(agentName(opened)): \(entry.name)")
     logLine("finksafe-broker", "command request \(opened.id.prefix(6))… for \(entry.id)")
@@ -203,8 +201,20 @@ func execCommand(_ request: JSON, actor: JSON, record: (VaultEntry?, String?, St
     return await finishRequest(opened.id, actor: actor, record: record)
 }
 
+/// Not-Aus: the command request ends for good – its plan is dropped and, if it is still open (it opened while the
+/// Not-Aus was being triggered), it is denied, so nobody sees it waiting during the Not-Aus.
+private func endCommandRequest(_ id: String) {
+    _ = commandPlans.take(id)
+    if desk.request(id)?.isCommand == true { denyForEmergency(id) }
+}
+
 /// Approved → run once (consumes the plan); pending → approval_required; denied/expired → that status.
 private func finishRequest(_ id: String, actor: JSON, record: (VaultEntry?, String?, String) -> Void) async -> JSON {
+    // Not-Aus while waiting: the request was denied and its plan dropped; an approved one does not run either.
+    if let refused = refuseDuringEmergency("Befehl", record: record) {
+        endCommandRequest(id)
+        return refused
+    }
     guard let current = desk.request(id) else { return statusReply("expired") }
     switch current.state {
     case .pending:
@@ -233,11 +243,19 @@ private func runPlanned(_ plan: PlannedCommand, actor: JSON, remembered: Bool) a
     let result: String
     var notes: [String] = []
     do {
-        let output = try await CommandRunner.run(plan.spec, entry: entry, plugin: plugin, input: plan.input, timeout: plan.timeout)
+        let output = try await runningCommands.track { stop in
+            // Registered first, then checked: a Not-Aus either finds this command in `runningCommands` or is seen here.
+            if vault.emergencyActive { stop.stop() }
+            return try await CommandRunner.run(plan.spec, entry: entry, plugin: plugin, input: plan.input, timeout: plan.timeout, stop: stop)
+        }
         reply = execResultJSON(output)
         result = output.timedOut ? "timeout" : output.exitCode.map { "exit \($0)" } ?? "beendet"
         if output.redacted > 0 { notes.append("\(output.redacted) geschwärzt") }
         if output.truncated { notes.append("gekürzt") }
+    } catch let problem as ExecError where problem == .stopped {
+        // Not-Aus: the process group is gone; the agent gets no output, only why.
+        reply = emergencyReply()
+        result = DenyReason.emergencyStop.rawValue
     } catch let problem as ExecError {
         reply = statusReply(problem.code)
         result = problem.code

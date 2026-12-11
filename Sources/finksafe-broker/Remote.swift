@@ -151,8 +151,8 @@ func approveRequest(_ id: String, by approver: Approver, seconds: Double? = nil,
                     started: Date = Date()) -> Result<ApprovalDesk.Request, ApprovalError> {
     guard let pending = desk.request(id) else { return .failure(ApprovalError(code: "not_pending")) }
     // Not-Aus: nobody approves, not even a human (lifting needs the same Touch ID, Face ID or admin). Checked before the
-    // state: triggering it denied every open request, and the refusal must say why. Commands: #14.
-    if !pending.isCommand, vault.emergencyActive {
+    // state: triggering it denied every open request, and the refusal must say why. Commands too (command_approve).
+    if vault.emergencyActive {
         audit.append(actor: approver.actor, action: "approve_request", entry: nil, detail: "\(agentName(pending)): \(requestSummary(pending))",
                      result: DenyReason.emergencyStop.rawValue, durationMs: milliseconds(since: started))
         return .failure(ApprovalError(code: DenyReason.emergencyStop.rawValue))

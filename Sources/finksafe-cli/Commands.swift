@@ -19,7 +19,7 @@ Eintrag damit frei, bevor ein gemerkter Befehl läuft):
       {{feld}} = Feld des Eintrags, {{files.NAME}} = Pfad der kurzlebigen Datei NAME. Geheime Felder nur in --env,
       --stdin, --file – nie im Befehl. Ohne --entry: der eine Eintrag, der zum Werkzeug passt. Jeden neuen Befehl
       bestätigt der Mensch; wartet er noch: Exit 75, Anfrage-id auf stdout. Sonst Exit-Code und bereinigte Ausgabe des
-      Befehls (124 = Zeitlimit, 127 = Werkzeug fehlt, 77 = abgelehnt/nicht freigegeben, 64 = ungültig).
+      Befehls (124 = Zeitlimit, 127 = Werkzeug fehlt, 77 = abgelehnt/nicht freigegeben/Not-Aus, 64 = ungültig).
 """
 
 private func number(_ value: Any?) -> Int? { (value as? NSNumber)?.intValue }
@@ -316,6 +316,7 @@ func runCommand() {
         note("Sag dem Menschen Bescheid und warte dann weiter: finksafe-cli run --request \(id) --wait 120")
         exit(75)
     case "denied": fail("Der Mensch hat den Befehl abgelehnt.", code: 77)
+    case "emergency_stop": fail(message(for: status, detail: nil), code: 77)
     case "locked", "not_granted":
         fail("Eintrag nicht freigegeben – \(agentKey.isEmpty ? "FINKSAFE_AGENT_KEY setzen oder den Menschen freigeben lassen" : "der Agentenschlüssel gilt nicht für ihn")", code: 77)
     case "expired":
