@@ -3,6 +3,8 @@ import Foundation
 public enum DenyReason: String, Sendable {
     case locked
     case expired
+    /// Not-Aus (ADR 0009): ended for the whole Verbund until a human lifts it.
+    case emergencyStop = "emergency_stop"
 }
 
 public enum Access: Equatable, Sendable {
@@ -58,16 +60,16 @@ public final class GrantController: @unchecked Sendable {
         }
     }
 
-    /// Ends every grant.
-    public func lock() {
+    /// Ends every grant; running work and later checks report `reason`.
+    public func lock(reason: DenyReason = .locked) {
         let fired = mutex.withLock { () -> [Watcher] in
             grants.removeAll()
-            endReasons = ["*": .locked]
+            endReasons = ["*": reason]
             let all = Array(watchers.values)
             watchers.removeAll()
             return all
         }
-        fired.forEach { $0.onRevoke(.locked) }
+        fired.forEach { $0.onRevoke(reason) }
     }
 
     public func access(_ entry: String) -> Access {

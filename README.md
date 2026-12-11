@@ -220,6 +220,33 @@ den Befehl aus und gibt das Geheimnis nur an diesen einen Prozess, nach Bestäti
 Ein Agentenschlüssel heißt: Der Agent kann sich ohne dich freigeben. Gib ihn nur für die Einträge aus, die dieser
 Agent wirklich braucht.
 
+## Not-Aus
+
+Für den Ernstfall (ein Agent macht Unsinn, ein Gerät ist verloren): Der Not-Aus sperrt jede Finksafe-Instanz des
+Verbunds, bis ein Mensch ihn aufhebt ([ADR 0009](docs/adr/0009-not-aus-gilt-im-ganzen-verbund.md)). Anders als „Jetzt
+sperren“ kann sich danach kein Agent wieder freigeben, auch nicht mit seinem Agentenschlüssel.
+
+- **Auslösen** dürfen nur Menschen: auf Linux `finksafe-cli notaus trigger` (Admin-Socket, Rückfrage; `--yes` ohne).
+  Über MCP gibt es keinen Weg; `lock` bleibt, wie es ist. Auslösen, während er schon aktiv ist, ändert nichts.
+- **Sofort** enden auf der Instanz alle Freigaben, zwischengespeicherten Sitzungen und laufenden Anfragen; offene
+  Freigabe-Anfragen werden abgelehnt, ein wartender Agent bekommt `emergency_stop`.
+- **Solange er aktiv ist,** weist die Instanz `unlock`, `request_access` (ohne Anfrage, ohne Push), `request`,
+  `check_login`, das Freigeben einer Anfrage (App, iPhone, Passkey-Seite, `finksafe-cli approve`) und `grant` ab.
+  Agenten bekommen `emergency_stop` mit dem Satz „Not-Aus aktiv: Finksafe ist auf allen Instanzen gesperrt, bis ein
+  Mensch ihn aufhebt.“; `list_entries` antwortet weiter, mit `emergency_stop: true`. Ablehnen und `lock` gehen weiter.
+- **Verbund:** Der Zustand liegt im Tresor (hält über einen Neustart) und geht als Sync-Datensatz `notaus` an alle
+  Geräte; jede Instanz übernimmt ihn beim nächsten Abgleich (2 Sekunden nach dem Start, dann alle 15 Sekunden) und
+  bestätigt ihn mit `notaus_ack` in ihrer Gerätedatei. Gleiche Version von „aktiv“ und „nicht aktiv“ ergibt „aktiv“;
+  ein entferntes Gerät kann ihn weder auslösen noch aufheben. Instanzen mit einer Version ohne Not-Aus befolgen ihn
+  nicht und bleiben „noch nicht erreicht“ – alle Instanzen eines Verbunds aktualisieren.
+- **Aufheben** gilt für den ganzen Verbund: auf Linux `finksafe-cli notaus lift` (Rückfrage). Aufheben öffnet nichts;
+  danach ist jede Instanz gesperrt wie nach einem Neustart.
+- **Anzeigen:** `finksafe-cli notaus` zeigt Zeit, auslösendes Gerät („laut <Gerät>“) und je Instanz „bestätigt“ oder
+  „noch nicht erreicht“; auf dem Mac ohne Passwort, auslösen und aufheben dort in der App. `finksafe-cli status` nennt
+  ihn in einer Zeile.
+- **Protokoll:** `notaus` beim Auslösen und beim Übernehmen, `notaus_lift` beim Aufheben, abgewiesene Aufrufe mit dem
+  Ergebnis `emergency_stop`.
+
 ### Fernfreigabe per Passkey
 
 Für unterwegs, wenn ein Agent auf dem Mac läuft (z. B. Claude Code in einer Fernsitzung):
@@ -405,11 +432,11 @@ Andere Agenten (z. B. Buzz) – stdio-Eintrag:
 
 | Tool | Eingabe | Antwort |
 |---|---|---|
-| `list_entries` | – | `entries`: id, name, plugin, base, allow, granted, remaining – nie Geheimnisse |
-| `check_login` | `entry` | `success` · `invalid_credentials` · `locked` · `expired` · `unavailable` · `invalid_request` |
-| `request` | `entry`, `method` (GET/POST/PUT/PATCH/DELETE), `path`, optional `query`, `body` oder `raw` (`content_type` + `base64`, z. B. Uploads) | `status: ok` + `http_status`, `content_type`, `body` (oder `body_base64`); sonst `locked` · `expired` · `not_configured` · `invalid_request` · `login_failed` · `unavailable` |
-| `unlock` | – (Schlüssel aus env) | `unlocked` + Einträge · `denied` · `not_configured` |
-| `request_access` | `entries` (Namen/ids), `minutes` (1–60), `reason`, `wait_seconds` (0–120); oder `request_id` zum Weiterwarten | `approved` · `pending` (+ `request_id`, erneut aufrufen) · `denied` · `expired` · `not_configured` · `too_many_requests` · `invalid_request` |
+| `list_entries` | – | `entries`: id, name, plugin, base, allow, granted, remaining – nie Geheimnisse; bei Not-Aus `emergency_stop: true` |
+| `check_login` | `entry` | `success` · `invalid_credentials` · `locked` · `expired` · `unavailable` · `invalid_request` · `emergency_stop` |
+| `request` | `entry`, `method` (GET/POST/PUT/PATCH/DELETE), `path`, optional `query`, `body` oder `raw` (`content_type` + `base64`, z. B. Uploads) | `status: ok` + `http_status`, `content_type`, `body` (oder `body_base64`); sonst `locked` · `expired` · `not_configured` · `invalid_request` · `login_failed` · `unavailable` · `emergency_stop` |
+| `unlock` | – (Schlüssel aus env) | `unlocked` + Einträge · `denied` · `not_configured` · `emergency_stop` |
+| `request_access` | `entries` (Namen/ids), `minutes` (1–60), `reason`, `wait_seconds` (0–120); oder `request_id` zum Weiterwarten | `approved` · `pending` (+ `request_id`, erneut aufrufen) · `denied` · `expired` · `not_configured` · `too_many_requests` · `invalid_request` · `emergency_stop` |
 | `lock` | – | `locked` |
 | `finksafe_toolbox` | – | `tools`: id, name, binaries, installed, path, entries (passende Einträge), examples, help, persists, install |
 | `finksafe_exec` | `entry`, `argv`, optional `tool`, `env`, `stdin`, `files`, `cwd`, `input`, `timeout_seconds` (1–600), `reason`, `wait_seconds` (0–120); oder `request_id` zum Weiterwarten | `ok` + `exit_code`, `stdout`, `stderr`, `truncated`, `redacted`, `timed_out`, `duration_ms` · `approval_required` (+ `request_id`, `risks`) · `denied` · `expired` · `locked` · `tool_missing` · `secret_in_arguments` · `unknown_field` · `invalid_request` · `cwd_missing` · `spawn_failed` · `too_many_requests` · `already_used` |
@@ -705,7 +732,8 @@ Liegt `.env.agent` vor, lässt sie zusätzlich Claude Code im Container `list_en
 `{"op":"exec","entry","tool","argv","env","stdin","files","cwd","input","timeout_seconds","reason","wait_seconds"|"request_id"}`
 (Antwort `ok` mit `exit_code`, `stdout`, `stderr`, `redacted` …, oder `approval_required` mit `request_id` und `risks`),
 `{"op":"toolbox"}`, `{"op":"remote_admin","action","password",…}` (nur `finksafe-cli`; nicht über MCP oder Gateway;
-`status`, `sync_status`, `command_list`, `audit` ohne Passwort).
+`status`, `sync_status`, `command_list`, `audit`, `notaus_status` ohne Passwort). Bei Not-Aus antworten `unlock`,
+`request_access`, `request` und `check_login` mit `{"status":"emergency_stop","message":…}`.
 
 **Freigabeseite** (HTTP 127.0.0.1:47125, im Tailnet per `tailscale serve` auf :47124): `GET /r/<id>` (Freigabe oder
 Befehl), `POST /r/<id>/options|approve|deny` (`approve` mit `"remember": true` merkt einen Befehl),
@@ -719,7 +747,8 @@ Befehl), `POST /r/<id>/options|approve|deny` (`approve` mit `"remember": true` m
 `remote_test_push`, `remote_pair`, `remote_apns_save`, `remote_apns_clear`, `remote_device_delete`,
 `remote_device_rename`, `approve_request`, `deny_request`, `command_approve` (`request`, `remember`),
 `command_forget` (`entry`, `command`), `toolbox`, `sync_status`, `sync_create`, `sync_join`, `sync_approve`,
-`sync_remove`, `sync_leave`, `sync_now`, `delete_vault` (nur Testprofil). Jede Anfrage des MCP-Servers trägt
+`sync_remove`, `sync_leave`, `sync_now`, `notaus_trigger`, `notaus_lift` (`status` enthält `notaus`: `active`, `time`,
+`device_id`, `device_name`, `via`, `version`, `instances`), `delete_vault` (nur Testprofil). Jede Anfrage des MCP-Servers trägt
 `agent` (`client`, `name`, `pid`, `key`) für das Audit-Log.
 
 ## Lizenz

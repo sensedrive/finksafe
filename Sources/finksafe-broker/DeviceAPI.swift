@@ -137,6 +137,11 @@ enum DeviceAPI {
             let ids = items.compactMap { item -> String? in if case .string(let id) = item { id } else { nil } }
             guard ids.count == items.count, Set(ids).isSubset(of: Set(entries.map(\.id))) else { return .error("unknown_entry", status: 409) }
             let seconds = minutes.rounded() * 60
+            guard !vault.emergencyActive else {
+                audit.append(actor: approver.actor, action: "grant", entry: nil, detail: "\(ids.count) Einträge",
+                             result: DenyReason.emergencyStop.rawValue, durationMs: milliseconds(since: started))
+                return .error(DenyReason.emergencyStop.rawValue, status: 409)
+            }
             guard let grant = grants.grant(entries: Set(ids), duration: seconds, source: approver.grantSource) else {
                 return .error("invalid_request")
             }

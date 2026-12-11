@@ -43,6 +43,8 @@ in einer Agentensitzung.
   finksafe-cli sync remove <id>             Gerät entfernen (neuer Tresorschlüssel) bzw. Anfrage ablehnen
   finksafe-cli sync now | leave
 
+  finksafe-cli notaus                       Not-Aus: Zustand und Instanzen (ohne Passwort); auslösen und aufheben in der App
+
   --password-stdin   Passwort (und ggf. ntfy-Token) zeilenweise von stdin statt vom Terminal
   FINKSAFE_BROKER    host:port des Brokers (Standard 127.0.0.1:47123; Agentenlaufzeit gateway:47123)
   FINKSAFE_AGENT_KEY Agentenschlüssel (run/toolbox): Name im Protokoll bestätigt; gibt Einträge für gemerkte Befehle frei
@@ -163,6 +165,7 @@ func message(for code: String, detail: String?) -> String {
     case "unknown_entry": "Unbekannter Eintrag – Name oder id wie in der App."
     case "unknown_command": "Unbekannter Befehl – die id zeigt finksafe-cli commands <eintrag>."
     case "invalid_request": "Ungültige Anfrage – ist Finksafe aktuell?"
+    case "emergency_stop": "Not-Aus aktiv: Finksafe ist auf allen Instanzen gesperrt, bis ein Mensch ihn aufhebt."
     default: "Fehler: \(code)"
     }
 }
@@ -254,6 +257,42 @@ func syncSummary(_ sync: [String: Any]?) {
     if let last = sync["last_sync"] as? String { print("  Letzter Abgleich: \(last)") }
 }
 
+/// One line for `finksafe-cli status`.
+func emergencyLine(_ notaus: [String: Any]?) -> String {
+    guard let notaus, notaus["active"] as? Bool == true else { return "Not-Aus: nicht aktiv" }
+    return "Not-Aus: AKTIV seit \(notaus["time"] as? String ?? "?") – finksafe-cli notaus"
+}
+
+/// `finksafe-cli notaus`: state, who triggered it, and every instance of the Verbund.
+func printEmergency(_ notaus: [String: Any]?) {
+    guard let notaus else { return print("Not-Aus: unbekannt – ist Finksafe aktuell?") }
+    let via = switch notaus["via"] as? String {
+    case "app": "App"
+    case "iphone": "iPhone"
+    case "cli": "Terminal"
+    case let other?: other
+    default: "?"
+    }
+    let who = "laut \(notaus["device_name"] as? String ?? "?") über \(via)"
+    if notaus["active"] as? Bool == true {
+        print("Not-Aus aktiv seit \(notaus["time"] as? String ?? "?"), ausgelöst \(who)")
+        print("  Kein Agent kommt an Zugänge, auch nicht mit Agentenschlüssel; Freigeben geht erst nach dem Aufheben.")
+    } else if notaus["time"] is String {
+        print("Not-Aus: nicht aktiv (zuletzt aufgehoben \(notaus["time"] as? String ?? "?") \(who))")
+    } else {
+        print("Not-Aus: nicht aktiv")
+    }
+    let instances = notaus["instances"] as? [[String: Any]] ?? []
+    guard !instances.isEmpty else { return print("  Instanzen: nur diese (kein Verbund)") }
+    print("  Instanzen:")
+    for item in instances {
+        let me = item["self"] as? Bool == true ? " (diese)" : ""
+        let state = item["confirmed"] as? Bool == true ? "bestätigt \(item["confirmed_at"] as? String ?? "")" : "noch nicht erreicht"
+        let origin = (item["origin"] as? String).map { "  \($0)" } ?? ""
+        print("    \(item["name"] as? String ?? "?")\(me)  \(item["platform"] as? String ?? "?")  \(state)  zuletzt abgeglichen \(item["last_seen"] as? String ?? "–")\(origin)")
+    }
+}
+
 if let first = arguments.first, ["run", "toolbox", "commands", "log"].contains(first) {
     arguments.removeFirst()
     switch first {
@@ -302,6 +341,19 @@ if arguments.first == "sync" {
     }
     exit(0)
 }
+
+#if !os(Linux)
+if arguments.first == "notaus" {
+    arguments.removeFirst()
+    guard arguments.isEmpty || arguments == ["status"] else {
+        fail("Auf dem Mac lösen die App (Not-Aus) und die iPhone-App den Not-Aus aus; aufheben mit Touch ID in der App. finksafe-cli zeigt nur den Zustand.", code: 64)
+    }
+    let answer = call(["op": "remote_admin", "action": "notaus_status"])
+    guard answer["status"] as? String == "ok" else { fail(message(for: answer["status"] as? String ?? "?", detail: nil)) }
+    printEmergency(answer["notaus"] as? [String: Any])
+    exit(0)
+}
+#endif
 
 #if os(Linux)
 if let first = arguments.first, managementCommands.contains(first) {

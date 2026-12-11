@@ -103,6 +103,24 @@ final class GrantTests: XCTestCase {
         guard case .denied(.locked) = await running.value else { return XCTFail("expected locked") }
         XCTAssertLessThan(Date().timeIntervalSince(started), 1.5)
     }
+
+    func testEmergencyStopEndsRunningWorkWithItsOwnReason() async {
+        let grants = GrantController(clock: ManualClock())
+        grants.grant(entries: nil, duration: 60, source: "x")
+        let running = Task {
+            await grants.run(entry: "a") { () -> Int in
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                return 1
+            }
+        }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        grants.lock(reason: .emergencyStop)
+        guard case .denied(.emergencyStop) = await running.value else { return XCTFail("expected emergency_stop") }
+        XCTAssertEqual(DenyReason.emergencyStop.rawValue, "emergency_stop")
+        XCTAssertEqual(grants.access("a"), .denied(.emergencyStop))
+        grants.lock()
+        XCTAssertEqual(grants.access("a"), .denied(.locked), "after lifting: locked as after a restart")
+    }
 }
 
 final class TOTPTests: XCTestCase {

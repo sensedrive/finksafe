@@ -24,6 +24,7 @@ func runSync(_ reason: String) -> SyncReport? {
     guard syncEngine.status().configured else { return nil }
     do {
         let report = try syncEngine.sync(origin: vault.snapshot().remote?.origin)
+        if let change = report.emergency { adoptEmergency(change) }
         if report.applied > 0 {
             engine.invalidateAll()
             lastActivity.record("Synchronisiert: \(report.applied) Änderungen übernommen")

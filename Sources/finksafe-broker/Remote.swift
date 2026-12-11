@@ -68,12 +68,15 @@ func accessReply(_ request: ApprovalDesk.Request) -> JSON {
 
 func requestAccess(_ request: JSON, actor: JSON, record: (VaultEntry?, String?, String) -> Void) async -> JSON {
     let wait: Double = if case .number(let value)? = request["wait_seconds"], value.isFinite { min(max(value, 0), 120) } else { 60 }
+    // Not-Aus: no request, no push.
+    if let refused = refuseDuringEmergency(record: record) { return refused }
 
     if case .string(let id)? = request["request_id"] {
         guard desk.request(id) != nil, await desk.wait(id, timeout: wait) != nil, let current = desk.request(id) else {
             record(nil, "unbekannte Anfrage", "invalid_request")
             return statusReply("invalid_request")
         }
+        if let refused = refuseDuringEmergency(record: record) { return refused }
         return accessReply(current)
     }
 
@@ -131,6 +134,8 @@ func requestAccess(_ request: JSON, actor: JSON, record: (VaultEntry?, String?, 
     if let settings { Task { await pushRequest(opened, settings: settings) } }
 
     _ = await desk.wait(opened.id, timeout: wait)
+    // Denied by a Not-Aus while waiting.
+    if let refused = refuseDuringEmergency(detail, record: record) { return refused }
     return accessReply(desk.request(opened.id) ?? opened)
 }
 
@@ -144,7 +149,15 @@ struct ApprovalError: Error {
 /// command on its entry (command requests only).
 func approveRequest(_ id: String, by approver: Approver, seconds: Double? = nil, remember: Bool = false,
                     started: Date = Date()) -> Result<ApprovalDesk.Request, ApprovalError> {
-    guard let pending = desk.request(id), pending.state == .pending else { return .failure(ApprovalError(code: "not_pending")) }
+    guard let pending = desk.request(id) else { return .failure(ApprovalError(code: "not_pending")) }
+    // Not-Aus: nobody approves, not even a human (lifting needs the same Touch ID, Face ID or admin). Checked before the
+    // state: triggering it denied every open request, and the refusal must say why. Commands: #14.
+    if !pending.isCommand, vault.emergencyActive {
+        audit.append(actor: approver.actor, action: "approve_request", entry: nil, detail: "\(agentName(pending)): \(requestSummary(pending))",
+                     result: DenyReason.emergencyStop.rawValue, durationMs: milliseconds(since: started))
+        return .failure(ApprovalError(code: DenyReason.emergencyStop.rawValue))
+    }
+    guard pending.state == .pending else { return .failure(ApprovalError(code: "not_pending")) }
     if pending.isCommand { return approveCommand(pending, by: approver, remember: remember, started: started) }
     let known = Set(vault.snapshot().entries.map(\.id))
     let scope = Set(pending.entries).intersection(known)

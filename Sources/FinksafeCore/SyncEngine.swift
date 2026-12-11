@@ -81,6 +81,8 @@ public struct SyncReport: Sendable, Equatable {
     public let overwritten: [String]
     /// Device files that could not be decrypted (tampered, or sealed with a key this device does not have).
     public let unreadable: [String]
+    /// Not-Aus state of another device taken over in this run (ADR 0009).
+    public var emergency: EmergencyChange? = nil
 }
 
 public struct SyncStatus: Sendable, Equatable {
@@ -93,6 +95,8 @@ public struct SyncStatus: Sendable, Equatable {
         public let revoked: Bool
         /// When its device document was written.
         public let lastSeen: Date?
+        /// Approval page (Fernfreigabe) of that device, as its document says.
+        public var origin: String? = nil
     }
 
     public let configured: Bool
@@ -118,6 +122,8 @@ public final class SyncEngine: @unchecked Sendable {
     private let mutex = NSLock()
     /// Per process: device → written of its last read document.
     private var lastSeen: [String: Date]?
+    /// Per process: device → origin from its last read document.
+    private var origins: [String: String] = [:]
     private var lastSync: Date?
     private var lastError: String?
     private var attempted = false
@@ -244,8 +250,9 @@ public final class SyncEngine: @unchecked Sendable {
             let folder = URL(fileURLWithPath: state.folder)
             let keys = Self.vaultKeys(state)
             if lastSeen == nil, !keys.isEmpty {
-                lastSeen = Dictionary(SyncFolder.readDocuments(folder, keys: keys).documents.map { ($0.device.id, $0.written) },
-                                      uniquingKeysWith: { $1 })
+                let documents = SyncFolder.readDocuments(folder, keys: keys).documents
+                lastSeen = Dictionary(documents.map { ($0.device.id, $0.written) }, uniquingKeysWith: { $1 })
+                origins = Dictionary(documents.compactMap { doc in doc.device.origin.map { (doc.device.id, $0) } }, uniquingKeysWith: { $1 })
             }
             let ownKey = Data(base64Encoded: state.memberKey).flatMap { try? SoftwareAgreementKey(rawRepresentation: $0) }
             let pendingIDs = state.currentKeyID == nil ? [] : Set(Self.pending(state).map(\.id))
@@ -261,7 +268,7 @@ public final class SyncEngine: @unchecked Sendable {
                     id: member.id, name: member.name, platform: member.platform,
                     fingerprint: SyncFolder.fingerprint(publicKeyRaw: member.publicKeyRaw ?? Data()),
                     isSelf: member.id == state.deviceID, revoked: state.revoked.contains(member.id),
-                    lastSeen: lastSeen?[member.id]
+                    lastSeen: lastSeen?[member.id], origin: origins[member.id]
                 )
                 if pendingIDs.contains(member.id) { pending.append(entry) } else { members.append(entry) }
             }
@@ -331,6 +338,7 @@ public final class SyncEngine: @unchecked Sendable {
         // Documents and revocations; documents sealed with fresh keys count first.
         let (documents, unreadable) = SyncFolder.readDocuments(folder, keys: keys)
         lastSeen = Dictionary(documents.map { ($0.device.id, $0.written) }, uniquingKeysWith: { $1 })
+        origins = Dictionary(documents.compactMap { doc in doc.device.origin.map { (doc.device.id, $0) } }, uniquingKeysWith: { $1 })
         let ordered = documents.filter { $0.device.id != me }.sorted {
             (superseded.contains($0.keyID) ? 1 : 0, $0.device.id) < (superseded.contains($1.keyID) ? 1 : 0, $1.device.id)
         }
@@ -392,8 +400,9 @@ public final class SyncEngine: @unchecked Sendable {
             try mapped { try SyncFolder.writeDocument(document, key: keys[current]!, folder: folder) }
             lastSeen?[me] = document.written
         }
+        origins[me] = origin
         return SyncReport(applied: result.applied, written: write, joined: true, overwritten: result.overwritten,
-                          unreadable: unreadable)
+                          unreadable: unreadable, emergency: result.emergency)
     }
 
     // MARK: merge (pure)
@@ -402,6 +411,7 @@ public final class SyncEngine: @unchecked Sendable {
         var data: VaultData
         var applied: Int
         var overwritten: [String]
+        var emergency: EmergencyChange?
     }
 
     private struct Item {
@@ -436,7 +446,8 @@ public final class SyncEngine: @unchecked Sendable {
             changed.append(id)
         }
         var removed: [String] = []
-        for (id, record) in records where !record.deleted && local[id] == nil && projects(record.kind, withRemote: withRemote) {
+        for (id, record) in records where !record.deleted && local[id] == nil && projects(record.kind, withRemote: withRemote)
+            && record.kind != EmergencyStop.kind {
             if remoteFirst && remoteKinds.contains(record.kind) { continue }
             // Records this version cannot apply (newer format) are not deleted.
             guard applicable(record) else { continue }
@@ -473,8 +484,10 @@ public final class SyncEngine: @unchecked Sendable {
             return local[id].map { SyncMerge.canonical($0.data) == SyncMerge.canonical(winner.data) } == true ? nil : id
         })
         let applied = winners.filter { mine[$0.key] != $0.value }.count
+        let previousStop = data.notaus
         apply(&data, winners: winners, ids: incoming)
         renameCollisions(&data)
+        let emergency = incoming.contains(EmergencyStop.recordID) ? data.notaus.map { EmergencyChange(previous: previousStop, adopted: $0) } : nil
 
         // Renames (and anything that did not round-trip) are local changes.
         let after = project(data)
@@ -485,16 +498,17 @@ public final class SyncEngine: @unchecked Sendable {
             if !bumped { clock += 1; bumped = true }
             winners[id] = SyncRecord(kind: item.kind, key: item.key, rev: clock, by: me, deleted: false, data: item.data)
         }
+        EmergencyRecords.acknowledge(&winners, me: me, clock: &clock)
 
         state.records = winners
         state.clock = clock
         state.remoteSynced = withRemote
         data.sync = state
-        return Reconciled(data: data, applied: applied, overwritten: overwritten.sorted())
+        return Reconciled(data: data, applied: applied, overwritten: overwritten.sorted(), emergency: emergency)
     }
 
     private static func projects(_ kind: String, withRemote: Bool) -> Bool {
-        kind == "entry" || kind == "agent_key" || (withRemote && remoteKinds.contains(kind))
+        kind == "entry" || kind == "agent_key" || kind == EmergencyStop.kind || (withRemote && remoteKinds.contains(kind))
     }
 
     private static func project(_ data: VaultData) -> [String: Item] {
@@ -504,6 +518,9 @@ public final class SyncEngine: @unchecked Sendable {
         }
         for key in data.agentKeys {
             if let json = json(key) { items.append(Item(kind: "agent_key", key: key.id, data: json, label: key.name)) }
+        }
+        if let stop = data.notaus, let json = EmergencyRecords.json(stop) {
+            items.append(Item(kind: EmergencyStop.kind, key: EmergencyStop.key, data: json, label: "Not-Aus"))
         }
         if let remote = data.remote {
             for device in remote.devices {
@@ -544,6 +561,11 @@ public final class SyncEngine: @unchecked Sendable {
         }
         data.entries = merged(data.entries, kind: "entry", key: \.uid, created: \.created, fix: { $0.uid = $1 })
         data.agentKeys = merged(data.agentKeys, kind: "agent_key", key: \.id, created: \.created)
+        // The Not-Aus is never deleted, only switched off.
+        if let record = records.first(where: { $0.kind == EmergencyStop.kind && $0.key == EmergencyStop.key }), !record.deleted,
+           let stop: EmergencyStop = decode(record.data) {
+            data.notaus = stop
+        }
         guard var remote = data.remote else { return }
         remote.devices = merged(remote.devices, kind: "remote_device", key: \.id, created: \.created)
         if let record = records.first(where: { $0.kind == "apns" }) {
@@ -584,6 +606,7 @@ public final class SyncEngine: @unchecked Sendable {
         case "remote_device": (decode(record.data) as RemoteDevice?) != nil
         case "apns": (decode(record.data) as APNsSettings?) != nil
         case "ntfy": record.data?["topic"] != nil
+        case EmergencyStop.kind: (decode(record.data) as EmergencyStop?) != nil
         default: false
         }
     }
@@ -688,6 +711,7 @@ public final class SyncEngine: @unchecked Sendable {
 
     private func resetSession() {
         lastSeen = nil
+        origins = [:]
         lastSync = nil
         lastError = nil
         attempted = false
